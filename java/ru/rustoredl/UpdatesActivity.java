@@ -60,7 +60,8 @@ public class UpdatesActivity extends Activity {
         int state = ST_IDLE;         // ST_*
         int pct;
         String msg;
-        boolean blocked;             // витрина требует более новый Android
+        boolean requiresNewerAndroid;
+        int minSdk;
         boolean sigMismatch;         // подпись витрины ≠ подпись установленного
         volatile boolean cancelRequested;
         volatile HttpURLConnection connection;
@@ -383,22 +384,6 @@ public class UpdatesActivity extends Activity {
                 && cmpVersion(newVer, pi.versionName) > 0;
         if (!newer) return;
 
-        // витрина требует более новый Android, чем стоит на устройстве
-        if (minSdk > android.os.Build.VERSION.SDK_INT) {
-            Info bl = new Info();
-            bl.pkg = pi.packageName;
-            bl.name = TextUtils.isEmpty(newName)
-                    ? String.valueOf(pi.applicationInfo.loadLabel(pm)) : newName;
-            bl.oldV = pi.versionName == null ? "?" : pi.versionName;
-            bl.newV = newVer;
-            bl.size = size;
-            bl.blocked = true;
-            bl.msg = "Витрина требует Android " + minSdkVersionName(minSdk) + "+";
-            synchronized (data) { data.add(bl); }
-            ui.post(adapter::notifyDataSetChanged);
-            return;
-        }
-
         Info in = new Info();
         in.pkg = pi.packageName;
         in.name = TextUtils.isEmpty(newName) ? String.valueOf(pi.applicationInfo.loadLabel(pm)) : newName;
@@ -408,6 +393,12 @@ public class UpdatesActivity extends Activity {
         in.newCode = newCode;
         in.size = size;
         in.iconUrl = iconUrl;
+        in.minSdk = minSdk;
+        in.requiresNewerAndroid = minSdk > android.os.Build.VERSION.SDK_INT;
+        if (in.requiresNewerAndroid) {
+            in.msg = "Требуется Android " + minSdkVersionName(minSdk)
+                    + "+ · APK можно скачать, но не установить на этом устройстве";
+        }
         String mine = installedSig(pm, pi.packageName);
         if (mine != null) {
             boolean ok = false;
@@ -464,22 +455,59 @@ public class UpdatesActivity extends Activity {
 
     // ------------------------------------------------------- обновление в тап
 
+    private boolean incompatibleDownloadsAllowed() {
+        return getSharedPreferences("cfg", MODE_PRIVATE)
+                .getBoolean("allowIncompatibleDownloads", true);
+    }
+
     private void updateApp(final Info in) {
-        enqueueUpdate(in);
+        if (in.requiresNewerAndroid && !incompatibleDownloadsAllowed()) {
+            Toast.makeText(this, "Скачивание выключено в Настройках", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (in.requiresNewerAndroid) {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("Требуется Android " + minSdkVersionName(in.minSdk) + "+")
+                    .setMessage("APK обновления можно скачать, но установить его на этом устройстве нельзя. "
+                            + "Для переноса включи «Сохранить в Загрузки» в настройках.")
+                    .setPositiveButton("Скачать APK", (d, w) -> enqueueUpdate(in))
+                    .setNegativeButton("Отмена", null)
+                    .show();
+        } else {
+            enqueueUpdate(in);
+        }
     }
 
     private void updateAll() {
         List<Info> selected = new ArrayList<>();
+        int incompatible = 0;
         for (Info in : data) {
-            if (!in.blocked && in.state != ST_DONE && !active.containsKey(in.pkg)) selected.add(in);
+            if (in.state != ST_DONE && !active.containsKey(in.pkg)
+                    && (!in.requiresNewerAndroid || incompatibleDownloadsAllowed())) {
+                selected.add(in);
+                if (in.requiresNewerAndroid) incompatible++;
+            }
         }
         if (selected.isEmpty()) {
             Toast.makeText(this, "Нет доступных обновлений для загрузки", Toast.LENGTH_SHORT).show();
             return;
         }
-        for (Info in : selected) enqueueUpdate(in);
-        status("В очереди " + selected.size() + " " + appsWord(selected.size())
-                + " · одновременно: " + updateConcurrency());
+        Runnable start = () -> {
+            for (Info in : selected) enqueueUpdate(in);
+            status("В очереди " + selected.size() + " " + appsWord(selected.size())
+                    + " · одновременно: " + updateConcurrency());
+        };
+        if (incompatible > 0) {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("Есть несовместимые обновления")
+                    .setMessage(incompatible + " APK требуют Android новее установленного. Их можно скачать, "
+                            + "но нельзя установить на этом устройстве.")
+                    .setPositiveButton("Скачать всё", (d, w) -> start.run())
+                    .setNegativeButton("Отмена", null)
+                    .show();
+        } else {
+            start.run();
+        }
     }
 
     private static String appsWord(int n) {
@@ -498,7 +526,8 @@ public class UpdatesActivity extends Activity {
     }
 
     private void enqueueUpdate(Info in) {
-        if (in == null || in.blocked || active.containsKey(in.pkg) || in.state == ST_DONE) return;
+        if (in == null || active.containsKey(in.pkg) || in.state == ST_DONE
+                || (in.requiresNewerAndroid && !incompatibleDownloadsAllowed())) return;
         in.state = ST_DOWNLOADING;
         in.pct = 0;
         in.cancelRequested = false;
@@ -583,8 +612,17 @@ public class UpdatesActivity extends Activity {
                 apks.add(dst);
             }
 
+            int extractedMinSdk = MainActivity.apkMinSdk(ctx, apks);
+            int requiredSdk = extractedMinSdk > 0 ? extractedMinSdk : in.minSdk;
+            if (requiredSdk > android.os.Build.VERSION.SDK_INT && !incompatibleDownloadsAllowed()) {
+                in.minSdk = requiredSdk;
+                in.requiresNewerAndroid = true;
+                throw new IOException("Скачивание APK для более новой Android выключено в Настройках");
+            }
             org.json.JSONArray saved = new org.json.JSONArray();
-            if (ctx.getSharedPreferences("cfg", MODE_PRIVATE).getBoolean("saveCopy", false)) {
+            boolean saveCopy = ctx.getSharedPreferences("cfg", MODE_PRIVATE).getBoolean("saveCopy", false)
+                    || requiredSdk > android.os.Build.VERSION.SDK_INT;
+            if (saveCopy) {
                 try {
                     saved = MainActivity.saveToDownloads(ctx, in.pkg, in.newV, apks);
                 } catch (Exception copyError) {
@@ -593,8 +631,14 @@ public class UpdatesActivity extends Activity {
             }
             HistoryActivity.addRecord(ctx, in.pkg, in.name, in.newV, apks, saved);
 
-            boolean canInstall = ctx.getPackageManager().canRequestPackageInstalls();
-            if (canInstall) {
+            if (requiredSdk > android.os.Build.VERSION.SDK_INT) {
+                in.minSdk = requiredSdk;
+                in.requiresNewerAndroid = true;
+                result = "Скачано · APK сохранены в "
+                        + (saved.length() > 0 ? "Загрузках и Истории" : "Истории")
+                        + " · требуется Android " + minSdkVersionName(requiredSdk)
+                        + "+; установка на этом устройстве невозможна";
+            } else if (ctx.getPackageManager().canRequestPackageInstalls()) {
                 try {
                     MainActivity.install(ctx, apks, in.pkg, in.newV);
                     result = "Скачано · запрос отправлен установщику";
@@ -736,8 +780,10 @@ public class UpdatesActivity extends Activity {
     private void refreshUpdateAll() {
         if (updateAllBtn == null || scanning) return;
         boolean available = false;
+        boolean allowIncompatible = incompatibleDownloadsAllowed();
         for (Info in : data) {
-            if (!in.blocked && in.state != ST_DONE && !active.containsKey(in.pkg)) {
+            if (in.state != ST_DONE && !active.containsKey(in.pkg)
+                    && (!in.requiresNewerAndroid || allowIncompatible)) {
                 available = true;
                 break;
             }
@@ -801,22 +847,32 @@ public class UpdatesActivity extends Activity {
                 pb.setVisibility(View.GONE);
                 if (in.state == ST_DONE) {
                     state.setVisibility(View.VISIBLE);
-                    state.setTextColor(getResources().getColor(R.color.success));
+                    state.setTextColor(getResources().getColor(in.requiresNewerAndroid
+                            ? R.color.danger : R.color.success));
                     state.setText(in.msg == null ? "Скачано · APK готовы к установке" : in.msg);
-                    btn.setVisibility(View.VISIBLE);
-                    btn.setText("Установить");
-                    btn.setEnabled(true);
-                    btn.setOnClickListener(bv -> installSaved(in));
+                    if (in.requiresNewerAndroid) {
+                        btn.setVisibility(View.GONE);
+                    } else {
+                        btn.setVisibility(View.VISIBLE);
+                        btn.setText("Установить");
+                        btn.setEnabled(true);
+                        btn.setOnClickListener(bv -> installSaved(in));
+                    }
                 } else {
-                    btn.setVisibility(in.blocked ? View.GONE : View.VISIBLE);
+                    boolean incompatibleDisabled = in.requiresNewerAndroid && !incompatibleDownloadsAllowed();
+                    btn.setVisibility(incompatibleDisabled ? View.GONE : View.VISIBLE);
                     boolean busy = active.containsKey(in.pkg);
-                    btn.setText(busy ? "…" : "Обновить");
+                    btn.setText(busy ? "…" : (in.requiresNewerAndroid ? "Скачать" : "Обновить"));
                     btn.setEnabled(!busy);
-                    if (!in.blocked) btn.setOnClickListener(bv -> updateApp(in));
-                    if (in.blocked) {
+                    btn.setOnClickListener(bv -> updateApp(in));
+                    if (in.requiresNewerAndroid) {
                         state.setVisibility(View.VISIBLE);
                         state.setTextColor(getResources().getColor(R.color.danger));
-                        state.setText(in.msg == null ? "" : in.msg);
+                        String warning = "Требуется Android " + minSdkVersionName(in.minSdk)
+                                + "+ · скачать можно, установить здесь нельзя";
+                        if (incompatibleDisabled) warning += " · скачивание выключено в Настройках";
+                        if (in.state == ST_ERROR && in.msg != null) warning = in.msg + " · " + warning;
+                        state.setText(warning);
                     } else if (in.state == ST_ERROR) {
                         state.setVisibility(View.VISIBLE);
                         state.setTextColor(getResources().getColor(R.color.danger));

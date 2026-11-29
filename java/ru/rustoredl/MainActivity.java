@@ -88,6 +88,25 @@ public class MainActivity extends Activity {
     String appName = "?";
     long appId = 0;
     String version = "?";
+    int appMinSdkVersion;
+
+    private static int minAndroidMajorToApi(int major) {
+        switch (major) {
+            case 16: return 36;
+            case 15: return 35;
+            case 14: return 34;
+            case 13: return 33;
+            case 12: return 31;
+            case 11: return 30;
+            case 10: return 29;
+            case 9: return 28;
+            case 8: return 26;
+            case 7: return 24;
+            case 6: return 23;
+            case 5: return 21;
+            default: return 0;
+        }
+    }
 
     // ---- состояние загрузки (static: переживает пересоздание Activity) ----
     static final int DL_SEGMENTS = 8;      // параллельные соединения (проверено: ~4x прирост)
@@ -728,6 +747,7 @@ public class MainActivity extends Activity {
         final long size = body.optLong("fileSize", 0);
         final int minSdk = body.optInt("minSdkVersion", 0);
         final int minAndroid = body.optInt("minAndroidVersion", 0); // готовая версия «9», «6»…
+        appMinSdkVersion = Math.max(minSdk, minAndroidMajorToApi(minAndroid));
         JSONObject rt = body.optJSONObject("rating");
         final double rating = rt == null ? 0 : rt.optDouble("average", 0);
         final String whatsNew = body.optString("whatsNew", "").trim();
@@ -756,7 +776,10 @@ public class MainActivity extends Activity {
             pkgTv.setText(fPkg);
             if (fIcon != null) iconIv.setImageBitmap(fIcon);
             card.setVisibility(View.VISIBLE);
-            status("Готово к скачиванию");
+            status(appMinSdkVersion > Build.VERSION.SDK_INT
+                    ? "Внимание: требуется Android " + UpdatesActivity.minSdkVersionName(appMinSdkVersion)
+                            + "+. Скачать APK можно, установить на этом устройстве — нет."
+                    : "Готово к скачиванию");
             busy(false);
         });
     }
@@ -866,13 +889,31 @@ public class MainActivity extends Activity {
                 zip.delete();
                 if (apks.isEmpty()) throw new Exception("в архиве нет APK");
 
+                int extractedMinSdk = apkMinSdk(ctx, apks);
+                int requiredSdk = extractedMinSdk > 0 ? extractedMinSdk : appMinSdkVersion;
+                boolean allowIncompatible = ctx.getSharedPreferences("cfg", MODE_PRIVATE)
+                        .getBoolean("allowIncompatibleDownloads", true);
+                if (requiredSdk > Build.VERSION.SDK_INT && !allowIncompatible) {
+                    for (File apk : apks) apk.delete();
+                    throw new Exception("Скачивание APK для более новой Android выключено в Настройках");
+                }
+                boolean saveCopyForTransfer = saveCopy || requiredSdk > Build.VERSION.SDK_INT;
                 JSONArray saved = new JSONArray();
-                if (saveCopy) {
+                if (saveCopyForTransfer) {
                     ui.status("Сохраняю копию в Загрузки…");
-                    saved = saveToDownloads(ctx, pkg, version, apks);
+                    try {
+                        saved = saveToDownloads(ctx, pkg, version, apks);
+                    } catch (Exception copyError) {
+                        android.util.Log.w("RuStoreDL", "Could not save APK copy to Downloads", copyError);
+                    }
                 }
                 HistoryActivity.addRecord(ctx, pkg, appName, version, apks, saved);
-                if (ctx.getPackageManager().canRequestPackageInstalls()) {
+                if (requiredSdk > Build.VERSION.SDK_INT) {
+                    ui.finished("Скачано · APK сохранены в "
+                            + (saved.length() > 0 ? "Загрузках и Истории" : "Истории")
+                            + " · требуется Android " + UpdatesActivity.minSdkVersionName(requiredSdk)
+                            + "+; установка на этом устройстве невозможна", true);
+                } else if (ctx.getPackageManager().canRequestPackageInstalls()) {
                     ui.status("Устанавливаю (" + apks.size() + (apks.size() == 1 ? " файл)…" : " файлов)…"));
                     install(ctx, apks, pkg, version);
                     ui.finished("Скачано · запрос отправлен установщику", true);
@@ -893,6 +934,29 @@ public class MainActivity extends Activity {
 
     void onDownload() {
         if (pkg == null || appId == 0) { status("Сначала найди приложение"); return; }
+        if (appMinSdkVersion > Build.VERSION.SDK_INT
+                && !prefs.getBoolean("allowIncompatibleDownloads", true)) {
+            status("Скачивание APK для более новой Android выключено в Настройках");
+            return;
+        }
+        if (appMinSdkVersion > Build.VERSION.SDK_INT) {
+            String required = UpdatesActivity.minSdkVersionName(appMinSdkVersion);
+            new AlertDialog.Builder(this)
+                    .setTitle("Требуется Android " + required + "+")
+                    .setMessage("APK можно скачать, но установить его на этом устройстве нельзя: здесь Android "
+                            + Build.VERSION.RELEASE + ". Копия будет сохранена в «Загрузки» для переноса на совместимое устройство.")
+                    .setPositiveButton("Скачать APK", (d, w) -> prepareDownload())
+                    .setNegativeButton("Отмена", null)
+                    .show();
+            return;
+        }
+        prepareDownload();
+    }
+
+    private void prepareDownload() {
+        if (appMinSdkVersion > Build.VERSION.SDK_INT && !saveCopyCb.isChecked()) {
+            saveCopyCb.setChecked(true);
+        }
         final boolean saveCopy = saveCopyCb.isChecked();
         if (saveCopy && Build.VERSION.SDK_INT <= 28 && checkSelfPermission(
                 "android.permission.WRITE_EXTERNAL_STORAGE") != PackageManager.PERMISSION_GRANTED) {
@@ -1111,6 +1175,11 @@ public class MainActivity extends Activity {
                         + human(HistoryActivity.filesSize(fs))
                         + " в кэше). Установить сохранённый файл или скачать заново?")
                 .setPositiveButton("Установить", (d, w) -> {
+                    if (appMinSdkVersion > Build.VERSION.SDK_INT) {
+                        Toast.makeText(this, "Для этой версии нужен Android "
+                                + UpdatesActivity.minSdkVersionName(appMinSdkVersion) + "+", Toast.LENGTH_LONG).show();
+                        return;
+                    }
                     if (!ensureInstallPermission(this)) return;
                     busy(true);
                     status("Устанавливаю сохранённый файл…");
@@ -1393,6 +1462,17 @@ public class MainActivity extends Activity {
 
     void setStatus(final String s) {
         ui.post(() -> statusTv.setText(s));
+    }
+
+    /** Reads minSdk directly from the extracted base APK, independent of catalog metadata. */
+    static int apkMinSdk(Context ctx, List<File> apks) {
+        if (apks == null || apks.isEmpty()) return 0;
+        try {
+            android.content.pm.PackageInfo pi = ctx.getPackageManager()
+                    .getPackageArchiveInfo(apks.get(0).getAbsolutePath(), 0);
+            if (pi != null && pi.applicationInfo != null) return pi.applicationInfo.minSdkVersion;
+        } catch (Exception ignore) {}
+        return 0;
     }
 
     static void install(Context ctx, List<File> apks) throws Exception {
