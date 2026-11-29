@@ -46,6 +46,7 @@ import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -598,55 +599,173 @@ public class MainActivity extends Activity {
 
     void onFind() {
         final String q = input.getText().toString().trim();
-        if (q.isEmpty()) { status("Вставь ссылку на приложение из RuStore"); return; }
-        final String p = parsePkg(q);
-        if (p == null) { status("Не похоже на ссылку RuStore или имя пакета"); return; }
+        if (q.isEmpty()) { status("Введи название, пакет или ссылку на приложение RuStore"); return; }
+        final String directPkg = parsePkg(q);
+        final String query = directPkg == null ? q : directPkg;
         busy(true);
         card.setVisibility(View.GONE);
-        status("Ищу приложение…");
+        status("Ищу приложение в RuStore…");
+        new Thread(() -> {
+            if (directPkg != null) {
+                try {
+                    fetchAndShowApp(directPkg);
+                    return;
+                } catch (RuStoreApi.NotFound notFound) {
+                    // Пакет мог быть указан неверно или приложение опубликовано под другим ID.
+                    // Ищем по введённому пакету и дадим выбрать подходящую карточку каталога.
+                } catch (Exception e) {
+                    lookupFailed(e);
+                    return;
+                }
+            }
+            searchCatalog(query, directPkg != null);
+        }, "rustore-search").start();
+    }
+
+    /** Ищет приложения в каталоге по названию или пакету, чтобы находить TV-варианты и aliases. */
+    private void searchCatalog(String query, boolean packageQuery) {
+        try {
+            String encoded = URLEncoder.encode(query, "UTF-8");
+            JSONObject response = api("GET", API + "/apps?query=" + encoded
+                    + "&pageNumber=0&pageSize=20", null);
+            JSONObject body = response.optJSONObject("body");
+            org.json.JSONArray content = body == null ? null : body.optJSONArray("content");
+            final List<JSONObject> candidates = new ArrayList<>();
+            if (content != null) {
+                for (int i = 0; i < content.length(); i++) {
+                    JSONObject item = content.optJSONObject(i);
+                    if (item != null && item.optLong("appId", 0) > 0
+                            && !item.optString("packageName", "").isEmpty()) candidates.add(item);
+                }
+            }
+            if (packageQuery) {
+                candidates.sort((a, b) -> Integer.compare(
+                        packageDistance(query, a.optString("packageName", "")),
+                        packageDistance(query, b.optString("packageName", ""))));
+            }
+            ui.post(() -> showCatalogCandidates(query, candidates));
+        } catch (Exception e) {
+            lookupFailed(e);
+        }
+    }
+
+    /** У package-поиска ранжируем похожие packageName выше случайных совпадений по ключевым словам. */
+    private static int packageDistance(String query, String packageName) {
+        String a = query.replaceAll("[^A-Za-z0-9]", "").toLowerCase(java.util.Locale.ROOT);
+        String b = packageName.replaceAll("[^A-Za-z0-9]", "").toLowerCase(java.util.Locale.ROOT);
+        if (a.isEmpty() || b.isEmpty()) return Integer.MAX_VALUE;
+        if (a.equals(b)) return 0;
+        if (a.startsWith(b) || b.startsWith(a)) return Math.abs(a.length() - b.length());
+        int[] previous = new int[b.length() + 1];
+        for (int j = 0; j <= b.length(); j++) previous[j] = j;
+        for (int i = 1; i <= a.length(); i++) {
+            int[] current = new int[b.length() + 1];
+            current[0] = i;
+            for (int j = 1; j <= b.length(); j++) {
+                int cost = a.charAt(i - 1) == b.charAt(j - 1) ? 0 : 1;
+                current[j] = Math.min(Math.min(current[j - 1] + 1, previous[j] + 1), previous[j - 1] + cost);
+            }
+            previous = current;
+        }
+        return previous[b.length()];
+    }
+
+    private void showCatalogCandidates(String query, List<JSONObject> candidates) {
+        busy(false);
+        if (candidates.isEmpty()) {
+            status("В каталоге RuStore ничего не найдено. Попробуй название приложения или ссылку на его карточку.");
+            return;
+        }
+        if (candidates.size() == 1) {
+            loadAppByPackage(candidates.get(0).optString("packageName"));
+            return;
+        }
+
+        String[] labels = new String[candidates.size()];
+        for (int i = 0; i < candidates.size(); i++) {
+            JSONObject item = candidates.get(i);
+            String packageName = item.optString("packageName", "");
+            String app = item.optString("appName", "").trim();
+            if (app.isEmpty()) app = packageName;
+            String downloads = item.optString("roundedDownloadsText", "");
+            labels[i] = app + "\n" + packageName
+                    + (downloads.isEmpty() ? "" : "  ·  " + downloads);
+        }
+        status("Найдено приложений: " + candidates.size() + " · выбери нужное по названию и пакету");
+        new AlertDialog.Builder(this)
+                .setTitle("Результаты поиска: " + query)
+                .setItems(labels, (dialog, which) ->
+                        loadAppByPackage(candidates.get(which).optString("packageName")))
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void loadAppByPackage(String packageName) {
+        if (packageName == null || packageName.isEmpty()) return;
+        busy(true);
+        card.setVisibility(View.GONE);
+        status("Загружаю карточку приложения…");
         new Thread(() -> {
             try {
-                JSONObject body = api("GET", API + "/overallInfo/" + p, null).getJSONObject("body");
-                pkg = body.getString("packageName");
-                appId = body.getLong("appId");
-                version = body.optString("versionName", "?");
-                appName = body.optString("appName", pkg);
-                final String dev = body.optString("companyName", "");
-                final long size = body.optLong("fileSize", 0);
-                final int minSdk = body.optInt("minSdkVersion", 0);
-                final int minAndroid = body.optInt("minAndroidVersion", 0); // готовая версия «9», «6»…
-                JSONObject rt = body.optJSONObject("rating");
-                final double rating = rt == null ? 0 : rt.optDouble("average", 0);
-                final String whatsNew = body.optString("whatsNew", "").trim();
-                Bitmap icon = null;
-                try {
-                    InputStream is = openStream(body.getString("iconUrl"), 15000);
-                    icon = BitmapFactory.decodeStream(is);
-                    is.close();
-                } catch (Exception ignore) {}
-                final Bitmap fIcon = icon;
-                final String fPkg = pkg;
-                ui.post(() -> {
-                    nameTv.setText(appName);
-                    devTv.setText(dev);
-                    String meta = "Версия: " + version + "   •   " + human(size);
-                    if (minAndroid > 0)
-                        meta += "   •   Android: " + minAndroid + "+";
-                    else if (minSdk > 0)
-                        meta += "   •   Android: " + UpdatesActivity.minSdkVersionName(minSdk) + "+";
-                    if (rating > 0) meta += "   •   ★ " + rating;
-                    metaTv.setText(meta);
-                    setupWhatsNew(whatsNew, version);
-                    pkgTv.setText(fPkg);
-                    if (fIcon != null) iconIv.setImageBitmap(fIcon);
-                    card.setVisibility(View.VISIBLE);
-                    status("Готово к скачиванию");
-                    busy(false);
-                });
+                fetchAndShowApp(packageName);
             } catch (Exception e) {
-                ui.post(() -> { busy(false); status("Ошибка: " + e.getMessage()); });
+                lookupFailed(e);
             }
-        }).start();
+        }, "rustore-app-info").start();
+    }
+
+    /** Загружает полные сведения по packageName и обновляет карточку (вызывается из фонового потока). */
+    private void fetchAndShowApp(String packageName) throws Exception {
+        JSONObject response = api("GET", API + "/overallInfo/" + packageName, null);
+        JSONObject body = response.optJSONObject("body");
+        if (body == null || body.optLong("appId", 0) <= 0)
+            throw new RuStoreApi.NotFound("приложение не найдено");
+        pkg = body.optString("packageName", packageName);
+        appId = body.optLong("appId", 0);
+        version = body.optString("versionName", "?");
+        appName = body.optString("appName", pkg);
+        final String dev = body.optString("companyName", "");
+        final long size = body.optLong("fileSize", 0);
+        final int minSdk = body.optInt("minSdkVersion", 0);
+        final int minAndroid = body.optInt("minAndroidVersion", 0); // готовая версия «9», «6»…
+        JSONObject rt = body.optJSONObject("rating");
+        final double rating = rt == null ? 0 : rt.optDouble("average", 0);
+        final String whatsNew = body.optString("whatsNew", "").trim();
+        Bitmap icon = null;
+        try {
+            String iconUrl = body.optString("iconUrl", "");
+            if (!iconUrl.isEmpty()) {
+                InputStream is = openStream(iconUrl, 15000);
+                icon = BitmapFactory.decodeStream(is);
+                is.close();
+            }
+        } catch (Exception ignore) {}
+        final Bitmap fIcon = icon;
+        final String fPkg = pkg;
+        ui.post(() -> {
+            nameTv.setText(appName);
+            devTv.setText(dev);
+            String meta = "Версия: " + version + "   •   " + human(size);
+            if (minAndroid > 0)
+                meta += "   •   Android: " + minAndroid + "+";
+            else if (minSdk > 0)
+                meta += "   •   Android: " + UpdatesActivity.minSdkVersionName(minSdk) + "+";
+            if (rating > 0) meta += "   •   ★ " + rating;
+            metaTv.setText(meta);
+            setupWhatsNew(whatsNew, version);
+            pkgTv.setText(fPkg);
+            if (fIcon != null) iconIv.setImageBitmap(fIcon);
+            card.setVisibility(View.VISIBLE);
+            status("Готово к скачиванию");
+            busy(false);
+        });
+    }
+
+    private void lookupFailed(Exception e) {
+        String message = e.getMessage();
+        if (message == null || message.trim().isEmpty()) message = e.getClass().getSimpleName();
+        final String error = message;
+        ui.post(() -> { busy(false); status("Ошибка: " + error); });
     }
 
     /** «Что нового» → аккуратный список: каждый пункт с новой строки, «• текст».
