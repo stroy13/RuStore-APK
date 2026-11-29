@@ -45,7 +45,7 @@ public class DownloadService extends Service {
 
     /** Запуск пользовательской загрузки под службой. */
     public static void start(Context ctx, String pkg, String name, long appId,
-                             String ver, boolean saveCopy, MainActivity.DlUi ui) {
+                             String ver, boolean saveCopy, int minSdk, MainActivity.DlUi ui) {
         if (busy()) {
             if (ui != null) ui.finished("Уже идёт другая загрузка — подожди её окончания", false);
             return;
@@ -54,6 +54,7 @@ public class DownloadService extends Service {
         ctx.startForegroundService(new Intent(ctx, DownloadService.class)
                 .putExtra("pkg", pkg).putExtra("name", name).putExtra("appId", appId)
                 .putExtra("ver", ver).putExtra("saveCopy", saveCopy)
+                .putExtra("minSdk", minSdk)
                 .putExtra("threads", ui != null ? ui.threads() : 8));
     }
 
@@ -87,6 +88,7 @@ public class DownloadService extends Service {
         final long appIdN = i.getLongExtra("appId", 0);
         final String ver = i.getStringExtra("ver");
         final boolean saveCopy = i.getBooleanExtra("saveCopy", false);
+        final int minSdk = i.getIntExtra("minSdk", 0);
         final int threads = i.getIntExtra("threads", 8);
         startedAt = System.currentTimeMillis();
         curPct = 0; curDone = 0; curTotal = -1;
@@ -97,7 +99,7 @@ public class DownloadService extends Service {
         else
             startForeground(NOTIF_ID, first);
 
-        MainActivity.performDownload(this, pkg, name, appIdN, ver, saveCopy, new MainActivity.DlUi() {
+        MainActivity.performDownload(this, pkg, name, appIdN, ver, saveCopy, minSdk, new MainActivity.DlUi() {
             long lastN = 0;
 
             @Override public void status(String s) {

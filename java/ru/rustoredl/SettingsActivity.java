@@ -60,6 +60,18 @@ public class SettingsActivity extends Activity {
                     Toast.LENGTH_SHORT).show();
         });
 
+        Switch incompatibleDownloads = findViewById(R.id.incompatibleDownloadsSwitch);
+        incompatibleDownloads.setChecked(getSharedPreferences("cfg", MODE_PRIVATE)
+                .getBoolean("allowIncompatibleDownloads", true));
+        incompatibleDownloads.setOnCheckedChangeListener((CompoundButton sw, boolean on) -> {
+            getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                    .putBoolean("allowIncompatibleDownloads", on).apply();
+            Toast.makeText(SettingsActivity.this,
+                    on ? "Скачивание несовместимых APK разрешено с предупреждением"
+                            : "Скачивание APK для более новой Android выключено",
+                    Toast.LENGTH_SHORT).show();
+        });
+
         findViewById(R.id.exclusionsRow).setOnClickListener(v -> Exclusions.showDialog(this));
         View hiddenRow = findViewById(R.id.hiddenRow);
         if (hiddenRow != null) hiddenRow.setOnClickListener(v -> Exclusions.showHiddenDialog(this));
