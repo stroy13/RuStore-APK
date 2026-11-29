@@ -37,7 +37,7 @@ public final class AutoUpdater {
         String names = "";    // первые найденные (для уведомления)
     }
 
-    static final class Cand { String pkg, name, ver; long appId; }
+    static final class Cand { String pkg, name, ver; long appId; int minSdk; }
 
     private static volatile boolean running = false;
 
@@ -142,7 +142,7 @@ public final class AutoUpdater {
                 final CountDownLatch latch = new CountDownLatch(1);
                 final boolean[] ok = {false};
                 log.on("Автообновление: скачиваю " + c.name + "…");
-                MainActivity.performDownload(ctx, c.pkg, c.name, c.appId, c.ver, false,
+                MainActivity.performDownload(ctx, c.pkg, c.name, c.appId, c.ver, false, c.minSdk,
                         new MainActivity.DlUi() {
                             @Override public void status(String s) { }
                             @Override public void progress(boolean indet, int pct, long d, long t) {
@@ -212,6 +212,7 @@ public final class AutoUpdater {
         c.name = name;
         c.ver = newVer;
         c.appId = body.optLong("appId", 0);
+        c.minSdk = body.optInt("minSdkVersion", 0);
         if (c.appId != 0) todo.add(c);
     }
 

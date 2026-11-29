@@ -850,7 +850,7 @@ public class MainActivity extends Activity {
 
     /** Полный цикл: ссылка → скачивание → (копия) → история → установка. */
     static void performDownload(Context ctx, String pkg, String appName, long appId,
-                                String version, boolean saveCopy, DlUi uiRaw) {
+                                String version, boolean saveCopy, int catalogMinSdk, DlUi uiRaw) {
         dlPaused = false; dlCancelled = false; dlDone.set(0); dlTotal = -1;
         // защита от параллельных скачиваний (общий .part-файл).
         // «Залипший» флаг (поток умер, не успев прибраться) не блокирует:
@@ -890,7 +890,7 @@ public class MainActivity extends Activity {
                 if (apks.isEmpty()) throw new Exception("в архиве нет APK");
 
                 int extractedMinSdk = apkMinSdk(ctx, apks);
-                int requiredSdk = extractedMinSdk > 0 ? extractedMinSdk : appMinSdkVersion;
+                int requiredSdk = extractedMinSdk > 0 ? extractedMinSdk : catalogMinSdk;
                 boolean allowIncompatible = ctx.getSharedPreferences("cfg", MODE_PRIVATE)
                         .getBoolean("allowIncompatibleDownloads", true);
                 if (requiredSdk > Build.VERSION.SDK_INT && !allowIncompatible) {
@@ -982,7 +982,8 @@ public class MainActivity extends Activity {
         setDlStatus("Получаю ссылку…");
         final String fPkg = pkg, fVer = version, fName = appName;
         final long fAppId = appId;
-        DownloadService.start(this, fPkg, fName, fAppId, fVer, saveCopy, new DlUi() {
+        final int fMinSdk = appMinSdkVersion;
+        DownloadService.start(this, fPkg, fName, fAppId, fVer, saveCopy, fMinSdk, new DlUi() {
             @Override public void status(String s) { setDlStatus(s); }
             @Override public void progress(boolean indet, int pct, long done, long total) {
                 dlProgress.setVisibility(View.VISIBLE);
