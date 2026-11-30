@@ -316,7 +316,7 @@ public class HistoryActivity extends Activity {
             Button bi = v.findViewById(R.id.btnInstall);
             bi.setVisibility(have ? View.VISIBLE : View.GONE);
             bi.setOnClickListener(ev -> tryInstall(fs, rec));
-            v.findViewById(R.id.btnDel).setOnClickListener(ev -> deleteAt(i));
+            v.findViewById(R.id.btnDel).setOnClickListener(ev -> rowDialog(i));
             v.setOnClickListener(ev -> rowDialog(i));
             return v;
         }

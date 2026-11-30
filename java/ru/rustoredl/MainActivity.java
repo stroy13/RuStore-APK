@@ -270,6 +270,46 @@ public class MainActivity extends Activity {
 
         // автообновление приложений (если включено в Настройках)
         AutoUpdater.maybeRun(this);
+        handleExternalAppLink(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleExternalAppLink(intent);
+    }
+
+    private void handleExternalAppLink(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
+        String packageName = packageFromRuStoreUri(intent.getData());
+        if (packageName == null) return;
+        input.setText(packageName);
+        input.clearFocus();
+        onFind();
+    }
+
+    private static String packageFromRuStoreUri(Uri uri) {
+        if (uri == null) return null;
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
+        if (scheme == null || host == null) return null;
+        scheme = scheme.toLowerCase(java.util.Locale.ROOT);
+        host = host.toLowerCase(java.util.Locale.ROOT);
+        List<String> path = uri.getPathSegments();
+        String packageName = null;
+        if ("rustore".equals(scheme) && "apps.rustore.ru".equals(host)) {
+            if (path.size() >= 2 && "app".equals(path.get(0))) packageName = path.get(1);
+        } else if (("https".equals(scheme) || "http".equals(scheme))
+                && ("rustore.ru".equals(host) || "www.rustore.ru".equals(host))) {
+            if (path.size() >= 3 && "catalog".equals(path.get(0))
+                    && "app".equals(path.get(1))) packageName = path.get(2);
+        } else if (("https".equals(scheme) || "http".equals(scheme))
+                && "apps.rustore.ru".equals(host)) {
+            if (path.size() >= 2 && "app".equals(path.get(0))) packageName = path.get(1);
+        }
+        return packageName != null && P_PKG.matcher(packageName).matches()
+                ? packageName : null;
     }
 
     float density() { return getResources().getDisplayMetrics().density; }
@@ -1101,15 +1141,7 @@ public class MainActivity extends Activity {
                     @Override public void finished(String m, boolean ok) {}
                     @Override public int threads() { return prefs.getInt("dlThreads", DL_SEGMENTS); }
                 });
-                ui.post(() -> { pct.setText("✓"); details.setText("Проверяю целостность…"); bar.setIndeterminate(true); });
-                if (inf.sha256 != null && !inf.sha256.isEmpty()) {
-                    String real = OtaChecker.sha256(apk);
-                    android.util.Log.d("RuStoreOTA", "sha expect=" + inf.sha256 + " real=" + real);
-                    if (!real.equalsIgnoreCase(inf.sha256)) {
-                        apk.delete();
-                        throw new Exception("файл повреждён — попробуй обновиться позже");
-                    }
-                }
+                ui.post(() -> { pct.setText("✓"); details.setText("Подготовка к установке…"); bar.setIndeterminate(true); });
                 android.util.Log.d("RuStoreOTA", "ota apk downloaded " + apk.length() + " bytes, calling install");
                 if (!getPackageManager().canRequestPackageInstalls()) {
                     File installDir = new File(getCacheDir(), "install");

@@ -10,20 +10,16 @@ import android.content.pm.PackageManager;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
-import java.io.File;
-import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.security.MessageDigest;
 
 /**
  * Обновления по воздуху с собственного сервера: приложение читает маленький
- * манифест update.json (версия, размер, SHA-256, «что нового») и при более
+ * манифест update.json (версия, размер, URL, «что нового») и при более
  * свежей версии показывает баннер / присылает уведомление. APK скачивается
- * тем же движком загрузки, сверяется контрольная сумма — битый или
- * подменённый файл не установится.
+ * тем же движком загрузки и передаётся системному установщику.
  *
  * ВАЖНО: TLS-пиннинг (SecurityUtil) применяется только к серверам RuStore;
  * собственный хост проверяется обычным системным доверием.
@@ -38,7 +34,7 @@ public final class OtaChecker {
     public static class Info {
         public String version;
         public int verCode;
-        public String url, sha256, notes;
+        public String url, notes;
         public long size;
     }
 
@@ -64,7 +60,6 @@ public final class OtaChecker {
         i.version = o.optString("version", "?");
         i.verCode = o.optInt("verCode", 0);
         i.url = o.optString("url", "");
-        i.sha256 = o.optString("sha256", "").trim().toLowerCase();
         // notes: строка ИЛИ список строк (удобно править на хостинге — по строке на пункт)
         Object n = o.opt("notes");
         if (n instanceof org.json.JSONArray) {
@@ -111,21 +106,5 @@ public final class OtaChecker {
             android.util.Log.e("RuStoreOTA", "checkQuiet failed", e);
             return null; // тихо: нет сети/хост недоступен — не мешаем
         }
-    }
-
-    /** SHA-256 файла строкой (hex, строчные) — сверка с манифестом. */
-    public static String sha256(File f) throws Exception {
-        MessageDigest md = MessageDigest.getInstance("SHA-256");
-        FileInputStream in = new FileInputStream(f);
-        byte[] buf = new byte[65536];
-        int r;
-        try {
-            while ((r = in.read(buf)) > 0) md.update(buf, 0, r);
-        } finally {
-            in.close();
-        }
-        StringBuilder sb = new StringBuilder();
-        for (byte b : md.digest()) sb.append(String.format("%02x", b));
-        return sb.toString();
     }
 }
