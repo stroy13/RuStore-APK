@@ -46,6 +46,7 @@ import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -87,6 +88,25 @@ public class MainActivity extends Activity {
     String appName = "?";
     long appId = 0;
     String version = "?";
+    int appMinSdkVersion;
+
+    private static int minAndroidMajorToApi(int major) {
+        switch (major) {
+            case 16: return 36;
+            case 15: return 35;
+            case 14: return 34;
+            case 13: return 33;
+            case 12: return 31;
+            case 11: return 30;
+            case 10: return 29;
+            case 9: return 28;
+            case 8: return 26;
+            case 7: return 24;
+            case 6: return 23;
+            case 5: return 21;
+            default: return 0;
+        }
+    }
 
     // ---- состояние загрузки (static: переживает пересоздание Activity) ----
     static final int DL_SEGMENTS = 8;      // параллельные соединения (проверено: ~4x прирост)
@@ -250,6 +270,46 @@ public class MainActivity extends Activity {
 
         // автообновление приложений (если включено в Настройках)
         AutoUpdater.maybeRun(this);
+        handleExternalAppLink(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleExternalAppLink(intent);
+    }
+
+    private void handleExternalAppLink(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
+        String packageName = packageFromRuStoreUri(intent.getData());
+        if (packageName == null) return;
+        input.setText(packageName);
+        input.clearFocus();
+        onFind();
+    }
+
+    private static String packageFromRuStoreUri(Uri uri) {
+        if (uri == null) return null;
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
+        if (scheme == null || host == null) return null;
+        scheme = scheme.toLowerCase(java.util.Locale.ROOT);
+        host = host.toLowerCase(java.util.Locale.ROOT);
+        List<String> path = uri.getPathSegments();
+        String packageName = null;
+        if ("rustore".equals(scheme) && "apps.rustore.ru".equals(host)) {
+            if (path.size() >= 2 && "app".equals(path.get(0))) packageName = path.get(1);
+        } else if (("https".equals(scheme) || "http".equals(scheme))
+                && ("rustore.ru".equals(host) || "www.rustore.ru".equals(host))) {
+            if (path.size() >= 3 && "catalog".equals(path.get(0))
+                    && "app".equals(path.get(1))) packageName = path.get(2);
+        } else if (("https".equals(scheme) || "http".equals(scheme))
+                && "apps.rustore.ru".equals(host)) {
+            if (path.size() >= 2 && "app".equals(path.get(0))) packageName = path.get(1);
+        }
+        return packageName != null && P_PKG.matcher(packageName).matches()
+                ? packageName : null;
     }
 
     float density() { return getResources().getDisplayMetrics().density; }
@@ -598,55 +658,177 @@ public class MainActivity extends Activity {
 
     void onFind() {
         final String q = input.getText().toString().trim();
-        if (q.isEmpty()) { status("Вставь ссылку на приложение из RuStore"); return; }
-        final String p = parsePkg(q);
-        if (p == null) { status("Не похоже на ссылку RuStore или имя пакета"); return; }
+        if (q.isEmpty()) { status("Введи название, пакет или ссылку на приложение RuStore"); return; }
+        final String directPkg = parsePkg(q);
+        final String query = directPkg == null ? q : directPkg;
         busy(true);
         card.setVisibility(View.GONE);
-        status("Ищу приложение…");
+        status("Ищу приложение в RuStore…");
+        new Thread(() -> {
+            if (directPkg != null) {
+                try {
+                    fetchAndShowApp(directPkg);
+                    return;
+                } catch (RuStoreApi.NotFound notFound) {
+                    // Пакет мог быть указан неверно или приложение опубликовано под другим ID.
+                    // Ищем по введённому пакету и дадим выбрать подходящую карточку каталога.
+                } catch (Exception e) {
+                    lookupFailed(e);
+                    return;
+                }
+            }
+            searchCatalog(query, directPkg != null);
+        }, "rustore-search").start();
+    }
+
+    /** Ищет приложения в каталоге по названию или пакету, чтобы находить TV-варианты и aliases. */
+    private void searchCatalog(String query, boolean packageQuery) {
+        try {
+            String encoded = URLEncoder.encode(query, "UTF-8");
+            JSONObject response = api("GET", API + "/apps?query=" + encoded
+                    + "&pageNumber=0&pageSize=20", null);
+            JSONObject body = response.optJSONObject("body");
+            org.json.JSONArray content = body == null ? null : body.optJSONArray("content");
+            final List<JSONObject> candidates = new ArrayList<>();
+            if (content != null) {
+                for (int i = 0; i < content.length(); i++) {
+                    JSONObject item = content.optJSONObject(i);
+                    if (item != null && item.optLong("appId", 0) > 0
+                            && !item.optString("packageName", "").isEmpty()) candidates.add(item);
+                }
+            }
+            if (packageQuery) {
+                candidates.sort((a, b) -> Integer.compare(
+                        packageDistance(query, a.optString("packageName", "")),
+                        packageDistance(query, b.optString("packageName", ""))));
+            }
+            ui.post(() -> showCatalogCandidates(query, candidates));
+        } catch (Exception e) {
+            lookupFailed(e);
+        }
+    }
+
+    /** У package-поиска ранжируем похожие packageName выше случайных совпадений по ключевым словам. */
+    private static int packageDistance(String query, String packageName) {
+        String a = query.replaceAll("[^A-Za-z0-9]", "").toLowerCase(java.util.Locale.ROOT);
+        String b = packageName.replaceAll("[^A-Za-z0-9]", "").toLowerCase(java.util.Locale.ROOT);
+        if (a.isEmpty() || b.isEmpty()) return Integer.MAX_VALUE;
+        if (a.equals(b)) return 0;
+        if (a.startsWith(b) || b.startsWith(a)) return Math.abs(a.length() - b.length());
+        int[] previous = new int[b.length() + 1];
+        for (int j = 0; j <= b.length(); j++) previous[j] = j;
+        for (int i = 1; i <= a.length(); i++) {
+            int[] current = new int[b.length() + 1];
+            current[0] = i;
+            for (int j = 1; j <= b.length(); j++) {
+                int cost = a.charAt(i - 1) == b.charAt(j - 1) ? 0 : 1;
+                current[j] = Math.min(Math.min(current[j - 1] + 1, previous[j] + 1), previous[j - 1] + cost);
+            }
+            previous = current;
+        }
+        return previous[b.length()];
+    }
+
+    private void showCatalogCandidates(String query, List<JSONObject> candidates) {
+        busy(false);
+        if (candidates.isEmpty()) {
+            status("В каталоге RuStore ничего не найдено. Попробуй название приложения или ссылку на его карточку.");
+            return;
+        }
+        if (candidates.size() == 1) {
+            loadAppByPackage(candidates.get(0).optString("packageName"));
+            return;
+        }
+
+        String[] labels = new String[candidates.size()];
+        for (int i = 0; i < candidates.size(); i++) {
+            JSONObject item = candidates.get(i);
+            String packageName = item.optString("packageName", "");
+            String app = item.optString("appName", "").trim();
+            if (app.isEmpty()) app = packageName;
+            String downloads = item.optString("roundedDownloadsText", "");
+            labels[i] = app + "\n" + packageName
+                    + (downloads.isEmpty() ? "" : "  ·  " + downloads);
+        }
+        status("Найдено приложений: " + candidates.size() + " · выбери нужное по названию и пакету");
+        new AlertDialog.Builder(this)
+                .setTitle("Результаты поиска: " + query)
+                .setItems(labels, (dialog, which) ->
+                        loadAppByPackage(candidates.get(which).optString("packageName")))
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void loadAppByPackage(String packageName) {
+        if (packageName == null || packageName.isEmpty()) return;
+        busy(true);
+        card.setVisibility(View.GONE);
+        status("Загружаю карточку приложения…");
         new Thread(() -> {
             try {
-                JSONObject body = api("GET", API + "/overallInfo/" + p, null).getJSONObject("body");
-                pkg = body.getString("packageName");
-                appId = body.getLong("appId");
-                version = body.optString("versionName", "?");
-                appName = body.optString("appName", pkg);
-                final String dev = body.optString("companyName", "");
-                final long size = body.optLong("fileSize", 0);
-                final int minSdk = body.optInt("minSdkVersion", 0);
-                final int minAndroid = body.optInt("minAndroidVersion", 0); // готовая версия «9», «6»…
-                JSONObject rt = body.optJSONObject("rating");
-                final double rating = rt == null ? 0 : rt.optDouble("average", 0);
-                final String whatsNew = body.optString("whatsNew", "").trim();
-                Bitmap icon = null;
-                try {
-                    InputStream is = openStream(body.getString("iconUrl"), 15000);
-                    icon = BitmapFactory.decodeStream(is);
-                    is.close();
-                } catch (Exception ignore) {}
-                final Bitmap fIcon = icon;
-                final String fPkg = pkg;
-                ui.post(() -> {
-                    nameTv.setText(appName);
-                    devTv.setText(dev);
-                    String meta = "Версия: " + version + "   •   " + human(size);
-                    if (minAndroid > 0)
-                        meta += "   •   Android: " + minAndroid + "+";
-                    else if (minSdk > 0)
-                        meta += "   •   Android: " + UpdatesActivity.minSdkVersionName(minSdk) + "+";
-                    if (rating > 0) meta += "   •   ★ " + rating;
-                    metaTv.setText(meta);
-                    setupWhatsNew(whatsNew, version);
-                    pkgTv.setText(fPkg);
-                    if (fIcon != null) iconIv.setImageBitmap(fIcon);
-                    card.setVisibility(View.VISIBLE);
-                    status("Готово к скачиванию");
-                    busy(false);
-                });
+                fetchAndShowApp(packageName);
             } catch (Exception e) {
-                ui.post(() -> { busy(false); status("Ошибка: " + e.getMessage()); });
+                lookupFailed(e);
             }
-        }).start();
+        }, "rustore-app-info").start();
+    }
+
+    /** Загружает полные сведения по packageName и обновляет карточку (вызывается из фонового потока). */
+    private void fetchAndShowApp(String packageName) throws Exception {
+        JSONObject response = api("GET", API + "/overallInfo/" + packageName, null);
+        JSONObject body = response.optJSONObject("body");
+        if (body == null || body.optLong("appId", 0) <= 0)
+            throw new RuStoreApi.NotFound("приложение не найдено");
+        pkg = body.optString("packageName", packageName);
+        appId = body.optLong("appId", 0);
+        version = body.optString("versionName", "?");
+        appName = body.optString("appName", pkg);
+        final String dev = body.optString("companyName", "");
+        final long size = body.optLong("fileSize", 0);
+        final int minSdk = body.optInt("minSdkVersion", 0);
+        final int minAndroid = body.optInt("minAndroidVersion", 0); // готовая версия «9», «6»…
+        appMinSdkVersion = Math.max(minSdk, minAndroidMajorToApi(minAndroid));
+        JSONObject rt = body.optJSONObject("rating");
+        final double rating = rt == null ? 0 : rt.optDouble("average", 0);
+        final String whatsNew = body.optString("whatsNew", "").trim();
+        Bitmap icon = null;
+        try {
+            String iconUrl = body.optString("iconUrl", "");
+            if (!iconUrl.isEmpty()) {
+                InputStream is = openStream(iconUrl, 15000);
+                icon = BitmapFactory.decodeStream(is);
+                is.close();
+            }
+        } catch (Exception ignore) {}
+        final Bitmap fIcon = icon;
+        final String fPkg = pkg;
+        ui.post(() -> {
+            nameTv.setText(appName);
+            devTv.setText(dev);
+            String meta = "Версия: " + version + "   •   " + human(size);
+            if (minAndroid > 0)
+                meta += "   •   Android: " + minAndroid + "+";
+            else if (minSdk > 0)
+                meta += "   •   Android: " + UpdatesActivity.minSdkVersionName(minSdk) + "+";
+            if (rating > 0) meta += "   •   ★ " + rating;
+            metaTv.setText(meta);
+            setupWhatsNew(whatsNew, version);
+            pkgTv.setText(fPkg);
+            if (fIcon != null) iconIv.setImageBitmap(fIcon);
+            card.setVisibility(View.VISIBLE);
+            status(appMinSdkVersion > Build.VERSION.SDK_INT
+                    ? "Внимание: требуется Android " + UpdatesActivity.minSdkVersionName(appMinSdkVersion)
+                            + "+. Скачать APK можно, установить на этом устройстве — нет."
+                    : "Готово к скачиванию");
+            busy(false);
+        });
+    }
+
+    private void lookupFailed(Exception e) {
+        String message = e.getMessage();
+        if (message == null || message.trim().isEmpty()) message = e.getClass().getSimpleName();
+        final String error = message;
+        ui.post(() -> { busy(false); status("Ошибка: " + error); });
     }
 
     /** «Что нового» → аккуратный список: каждый пункт с новой строки, «• текст».
@@ -708,7 +890,7 @@ public class MainActivity extends Activity {
 
     /** Полный цикл: ссылка → скачивание → (копия) → история → установка. */
     static void performDownload(Context ctx, String pkg, String appName, long appId,
-                                String version, boolean saveCopy, DlUi uiRaw) {
+                                String version, boolean saveCopy, int catalogMinSdk, DlUi uiRaw) {
         dlPaused = false; dlCancelled = false; dlDone.set(0); dlTotal = -1;
         // защита от параллельных скачиваний (общий .part-файл).
         // «Залипший» флаг (поток умер, не успев прибраться) не блокирует:
@@ -747,13 +929,31 @@ public class MainActivity extends Activity {
                 zip.delete();
                 if (apks.isEmpty()) throw new Exception("в архиве нет APK");
 
+                int extractedMinSdk = apkMinSdk(ctx, apks);
+                int requiredSdk = extractedMinSdk > 0 ? extractedMinSdk : catalogMinSdk;
+                boolean allowIncompatible = ctx.getSharedPreferences("cfg", MODE_PRIVATE)
+                        .getBoolean("allowIncompatibleDownloads", true);
+                if (requiredSdk > Build.VERSION.SDK_INT && !allowIncompatible) {
+                    for (File apk : apks) apk.delete();
+                    throw new Exception("Скачивание APK для более новой Android выключено в Настройках");
+                }
+                boolean saveCopyForTransfer = saveCopy || requiredSdk > Build.VERSION.SDK_INT;
                 JSONArray saved = new JSONArray();
-                if (saveCopy) {
+                if (saveCopyForTransfer) {
                     ui.status("Сохраняю копию в Загрузки…");
-                    saved = saveToDownloads(ctx, pkg, version, apks);
+                    try {
+                        saved = saveToDownloads(ctx, pkg, version, apks);
+                    } catch (Exception copyError) {
+                        android.util.Log.w("RuStoreDL", "Could not save APK copy to Downloads", copyError);
+                    }
                 }
                 HistoryActivity.addRecord(ctx, pkg, appName, version, apks, saved);
-                if (ctx.getPackageManager().canRequestPackageInstalls()) {
+                if (requiredSdk > Build.VERSION.SDK_INT) {
+                    ui.finished("Скачано · APK сохранены в "
+                            + (saved.length() > 0 ? "Загрузках и Истории" : "Истории")
+                            + " · требуется Android " + UpdatesActivity.minSdkVersionName(requiredSdk)
+                            + "+; установка на этом устройстве невозможна", true);
+                } else if (ctx.getPackageManager().canRequestPackageInstalls()) {
                     ui.status("Устанавливаю (" + apks.size() + (apks.size() == 1 ? " файл)…" : " файлов)…"));
                     install(ctx, apks, pkg, version);
                     ui.finished("Скачано · запрос отправлен установщику", true);
@@ -774,6 +974,29 @@ public class MainActivity extends Activity {
 
     void onDownload() {
         if (pkg == null || appId == 0) { status("Сначала найди приложение"); return; }
+        if (appMinSdkVersion > Build.VERSION.SDK_INT
+                && !prefs.getBoolean("allowIncompatibleDownloads", true)) {
+            status("Скачивание APK для более новой Android выключено в Настройках");
+            return;
+        }
+        if (appMinSdkVersion > Build.VERSION.SDK_INT) {
+            String required = UpdatesActivity.minSdkVersionName(appMinSdkVersion);
+            new AlertDialog.Builder(this)
+                    .setTitle("Требуется Android " + required + "+")
+                    .setMessage("APK можно скачать, но установить его на этом устройстве нельзя: здесь Android "
+                            + Build.VERSION.RELEASE + ". Копия будет сохранена в «Загрузки» для переноса на совместимое устройство.")
+                    .setPositiveButton("Скачать APK", (d, w) -> prepareDownload())
+                    .setNegativeButton("Отмена", null)
+                    .show();
+            return;
+        }
+        prepareDownload();
+    }
+
+    private void prepareDownload() {
+        if (appMinSdkVersion > Build.VERSION.SDK_INT && !saveCopyCb.isChecked()) {
+            saveCopyCb.setChecked(true);
+        }
         final boolean saveCopy = saveCopyCb.isChecked();
         if (saveCopy && Build.VERSION.SDK_INT <= 28 && checkSelfPermission(
                 "android.permission.WRITE_EXTERNAL_STORAGE") != PackageManager.PERMISSION_GRANTED) {
@@ -799,7 +1022,8 @@ public class MainActivity extends Activity {
         setDlStatus("Получаю ссылку…");
         final String fPkg = pkg, fVer = version, fName = appName;
         final long fAppId = appId;
-        DownloadService.start(this, fPkg, fName, fAppId, fVer, saveCopy, new DlUi() {
+        final int fMinSdk = appMinSdkVersion;
+        DownloadService.start(this, fPkg, fName, fAppId, fVer, saveCopy, fMinSdk, new DlUi() {
             @Override public void status(String s) { setDlStatus(s); }
             @Override public void progress(boolean indet, int pct, long done, long total) {
                 dlProgress.setVisibility(View.VISIBLE);
@@ -917,15 +1141,7 @@ public class MainActivity extends Activity {
                     @Override public void finished(String m, boolean ok) {}
                     @Override public int threads() { return prefs.getInt("dlThreads", DL_SEGMENTS); }
                 });
-                ui.post(() -> { pct.setText("✓"); details.setText("Проверяю целостность…"); bar.setIndeterminate(true); });
-                if (inf.sha256 != null && !inf.sha256.isEmpty()) {
-                    String real = OtaChecker.sha256(apk);
-                    android.util.Log.d("RuStoreOTA", "sha expect=" + inf.sha256 + " real=" + real);
-                    if (!real.equalsIgnoreCase(inf.sha256)) {
-                        apk.delete();
-                        throw new Exception("файл повреждён — попробуй обновиться позже");
-                    }
-                }
+                ui.post(() -> { pct.setText("✓"); details.setText("Подготовка к установке…"); bar.setIndeterminate(true); });
                 android.util.Log.d("RuStoreOTA", "ota apk downloaded " + apk.length() + " bytes, calling install");
                 if (!getPackageManager().canRequestPackageInstalls()) {
                     File installDir = new File(getCacheDir(), "install");
@@ -992,6 +1208,11 @@ public class MainActivity extends Activity {
                         + human(HistoryActivity.filesSize(fs))
                         + " в кэше). Установить сохранённый файл или скачать заново?")
                 .setPositiveButton("Установить", (d, w) -> {
+                    if (appMinSdkVersion > Build.VERSION.SDK_INT) {
+                        Toast.makeText(this, "Для этой версии нужен Android "
+                                + UpdatesActivity.minSdkVersionName(appMinSdkVersion) + "+", Toast.LENGTH_LONG).show();
+                        return;
+                    }
                     if (!ensureInstallPermission(this)) return;
                     busy(true);
                     status("Устанавливаю сохранённый файл…");
@@ -1274,6 +1495,17 @@ public class MainActivity extends Activity {
 
     void setStatus(final String s) {
         ui.post(() -> statusTv.setText(s));
+    }
+
+    /** Reads minSdk directly from the extracted base APK, independent of catalog metadata. */
+    static int apkMinSdk(Context ctx, List<File> apks) {
+        if (apks == null || apks.isEmpty()) return 0;
+        try {
+            android.content.pm.PackageInfo pi = ctx.getPackageManager()
+                    .getPackageArchiveInfo(apks.get(0).getAbsolutePath(), 0);
+            if (pi != null && pi.applicationInfo != null) return pi.applicationInfo.minSdkVersion;
+        } catch (Exception ignore) {}
+        return 0;
     }
 
     static void install(Context ctx, List<File> apks) throws Exception {

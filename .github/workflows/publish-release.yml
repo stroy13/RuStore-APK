@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag matching AndroidManifest.xml versionName (for example v2.5)
+        description: Release tag matching AndroidManifest.xml versionName (for example v2.6)
         required: true
         type: string
       publish_release:
@@ -194,8 +194,13 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          gh release create "$RELEASE_TAG" RuStoreDL.apk \
-            --title "RuStoreDL $RELEASE_TAG" \
-            --target "$GITHUB_SHA" \
-            --generate-notes
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; replacing its APK asset."
+            gh release upload "$RELEASE_TAG" RuStoreDL.apk --clobber
+          else
+            gh release create "$RELEASE_TAG" RuStoreDL.apk \
+              --title "RuStoreDL $RELEASE_TAG" \
+              --target "$GITHUB_SHA" \
+              --generate-notes
+          fi
           gh release view "$RELEASE_TAG" --json url --jq .url

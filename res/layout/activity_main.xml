@@ -89,7 +89,7 @@
                     android:layout_marginTop="22dp"
                     android:background="@drawable/bg_field"
                     android:fontFamily="sans-serif"
-                    android:hint="Ссылка на приложение или имя пакета"
+                    android:hint="Название, пакет или ссылка на приложение"
                     android:imeOptions="actionGo"
                     android:inputType="textUri"
                     android:maxLines="1"
