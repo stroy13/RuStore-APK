@@ -2,6 +2,7 @@ package ru.rustoredl;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.app.PendingIntent;
 import android.content.ContentValues;
 import android.content.Context;
@@ -59,7 +60,9 @@ public class MainActivity extends Activity {
     static final String API = "https://backapi.rustore.ru/applicationData";
     static final String DONATE_URL = "https://spasibomir.ru/pay/35348";
     static final Pattern P_LINK = Pattern.compile("rustore\\.ru/catalog/app/([A-Za-z0-9._]+)");
+    static final Pattern P_SHARED_LINK = Pattern.compile("(?i)(?:https?://(?:www\\.)?rustore\\.ru/catalog/app/|https?://apps\\.rustore\\.ru/app/|rustore://apps\\.rustore\\.ru/app/)([A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+)+)");
     static final Pattern P_PKG = Pattern.compile("^[a-zA-Z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+)+$");
+    static final String LINK_HANDLER_ALIAS = "ru.rustoredl.LinkHandlerActivity";
 
     static MainActivity instance;
 
@@ -281,12 +284,32 @@ public class MainActivity extends Activity {
     }
 
     private void handleExternalAppLink(Intent intent) {
-        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
-        String packageName = packageFromRuStoreUri(intent.getData());
+        if (intent == null) return;
+        String packageName = null;
+        if (Intent.ACTION_VIEW.equals(intent.getAction())) {
+            packageName = packageFromRuStoreUri(intent.getData());
+        } else if (Intent.ACTION_SEND.equals(intent.getAction())) {
+            CharSequence shared = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+            if (shared == null) shared = intent.getCharSequenceExtra(Intent.EXTRA_HTML_TEXT);
+            if (shared == null) shared = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT);
+            packageName = packageFromSharedText(shared == null ? null : shared.toString());
+        }
         if (packageName == null) return;
         input.setText(packageName);
         input.clearFocus();
         onFind();
+    }
+
+    private static String packageFromSharedText(String text) {
+        if (text == null || text.trim().isEmpty()) return null;
+        String direct = packageFromRuStoreUri(Uri.parse(text.trim()));
+        if (direct != null) return direct;
+        Matcher matcher = P_SHARED_LINK.matcher(text);
+        while (matcher.find()) {
+            String packageName = matcher.group(1);
+            if (P_PKG.matcher(packageName).matches()) return packageName;
+        }
+        return null;
     }
 
     private static String packageFromRuStoreUri(Uri uri) {
@@ -740,23 +763,68 @@ public class MainActivity extends Activity {
             return;
         }
 
-        String[] labels = new String[candidates.size()];
-        for (int i = 0; i < candidates.size(); i++) {
-            JSONObject item = candidates.get(i);
-            String packageName = item.optString("packageName", "");
-            String app = item.optString("appName", "").trim();
-            if (app.isEmpty()) app = packageName;
-            String downloads = item.optString("roundedDownloadsText", "");
-            labels[i] = app + "\n" + packageName
-                    + (downloads.isEmpty() ? "" : "  ·  " + downloads);
-        }
         status("Найдено приложений: " + candidates.size() + " · выбери нужное по названию и пакету");
-        new AlertDialog.Builder(this)
-                .setTitle("Результаты поиска: " + query)
-                .setItems(labels, (dialog, which) ->
-                        loadAppByPackage(candidates.get(which).optString("packageName")))
-                .setNegativeButton("Отмена", null)
-                .show();
+        View content = getLayoutInflater().inflate(R.layout.dialog_catalog_results, null);
+        TextView subtitle = content.findViewById(R.id.catalogDialogSubtitle);
+        subtitle.setText("Запрос: «" + query + "»  ·  найдено: " + candidates.size());
+        android.widget.ListView results = content.findViewById(R.id.catalogResultsList);
+        results.setAdapter(new CatalogResultsAdapter(candidates));
+
+        Dialog dialog = new Dialog(this);
+        dialog.setContentView(content);
+        dialog.setCanceledOnTouchOutside(true);
+        content.findViewById(R.id.catalogDialogCancel).setOnClickListener(v -> dialog.dismiss());
+        results.setOnItemClickListener((parent, view, position, id) -> {
+            String selectedPackage = candidates.get(position).optString("packageName", "");
+            dialog.dismiss();
+            loadAppByPackage(selectedPackage);
+        });
+        dialog.show();
+        android.view.Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0x00000000));
+            android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+            int width = Math.min(metrics.widthPixels - dp(32), dp(560));
+            int height = Math.min(metrics.heightPixels - dp(96), dp(720));
+            window.setLayout(Math.max(dp(280), width), Math.max(dp(360), height));
+            window.setDimAmount(0.68f);
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        }
+    }
+
+    private int dp(float value) {
+        return (int) (value * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    private class CatalogResultsAdapter extends android.widget.BaseAdapter {
+        private final List<JSONObject> items;
+        CatalogResultsAdapter(List<JSONObject> items) { this.items = items; }
+        @Override public int getCount() { return items.size(); }
+        @Override public JSONObject getItem(int position) { return items.get(position); }
+        @Override public long getItemId(int position) { return position; }
+
+        @Override public View getView(int position, View convertView, android.view.ViewGroup parent) {
+            View row = convertView == null
+                    ? getLayoutInflater().inflate(R.layout.item_catalog_result, parent, false)
+                    : convertView;
+            JSONObject item = getItem(position);
+            String packageName = item.optString("packageName", "");
+            String name = item.optString("appName", "").trim();
+            if (name.isEmpty()) name = packageName;
+            String downloads = item.optString("roundedDownloadsText", "").trim();
+            ((TextView) row.findViewById(R.id.catalogResultAvatar)).setText(
+                    name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase(java.util.Locale.ROOT));
+            ((TextView) row.findViewById(R.id.catalogResultName)).setText(name);
+            ((TextView) row.findViewById(R.id.catalogResultPackage)).setText(packageName);
+            TextView downloadsView = row.findViewById(R.id.catalogResultDownloads);
+            if (downloads.isEmpty()) {
+                downloadsView.setVisibility(View.GONE);
+            } else {
+                downloadsView.setVisibility(View.VISIBLE);
+                downloadsView.setText("Загрузок: " + downloads);
+            }
+            return row;
+        }
     }
 
     private void loadAppByPackage(String packageName) {
