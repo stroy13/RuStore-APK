@@ -2,6 +2,7 @@ package ru.rustoredl;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.app.PendingIntent;
 import android.content.ContentValues;
 import android.content.Context;
@@ -47,6 +48,7 @@ import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -59,7 +61,17 @@ public class MainActivity extends Activity {
     static final String API = "https://backapi.rustore.ru/applicationData";
     static final String DONATE_URL = "https://spasibomir.ru/pay/35348";
     static final Pattern P_LINK = Pattern.compile("rustore\\.ru/catalog/app/([A-Za-z0-9._]+)");
+    static final Pattern P_SHARED_LINK = Pattern.compile("(?i)(?:https?://(?:www\\.)?rustore\\.ru/catalog/app/|https?://apps\\.rustore\\.ru/app/|rustore://apps\\.rustore\\.ru/app/)([A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+)+)");
     static final Pattern P_PKG = Pattern.compile("^[a-zA-Z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+)+$");
+    static final String LINK_HANDLER_ALIAS = "ru.rustoredl.LinkHandlerActivity";
+    private static final android.util.LruCache<String, Bitmap> CATALOG_ICON_CACHE =
+            new android.util.LruCache<String, Bitmap>(4 * 1024 * 1024) {
+                @Override protected int sizeOf(String key, Bitmap value) { return value.getByteCount(); }
+            };
+    private static final java.util.Set<String> CATALOG_ICON_REQUESTS =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+    private static final java.util.concurrent.ExecutorService CATALOG_ICON_EXECUTOR =
+            java.util.concurrent.Executors.newFixedThreadPool(3);
 
     static MainActivity instance;
 
@@ -281,12 +293,32 @@ public class MainActivity extends Activity {
     }
 
     private void handleExternalAppLink(Intent intent) {
-        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
-        String packageName = packageFromRuStoreUri(intent.getData());
+        if (intent == null) return;
+        String packageName = null;
+        if (Intent.ACTION_VIEW.equals(intent.getAction())) {
+            packageName = packageFromRuStoreUri(intent.getData());
+        } else if (Intent.ACTION_SEND.equals(intent.getAction())) {
+            CharSequence shared = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+            if (shared == null) shared = intent.getCharSequenceExtra(Intent.EXTRA_HTML_TEXT);
+            if (shared == null) shared = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT);
+            packageName = packageFromSharedText(shared == null ? null : shared.toString());
+        }
         if (packageName == null) return;
         input.setText(packageName);
         input.clearFocus();
         onFind();
+    }
+
+    private static String packageFromSharedText(String text) {
+        if (text == null || text.trim().isEmpty()) return null;
+        String direct = packageFromRuStoreUri(Uri.parse(text.trim()));
+        if (direct != null) return direct;
+        Matcher matcher = P_SHARED_LINK.matcher(text);
+        while (matcher.find()) {
+            String packageName = matcher.group(1);
+            if (P_PKG.matcher(packageName).matches()) return packageName;
+        }
+        return null;
     }
 
     private static String packageFromRuStoreUri(Uri uri) {
@@ -520,6 +552,25 @@ public class MainActivity extends Activity {
         // первый запуск Chromium-движка тяжёлый, на холодном старте под
         // нагрузкой он может подвесить UI-поток и дать ANR
         webToggle.setOnClickListener(v -> toggleWeb());
+        View browserClose = findViewById(R.id.browserClose);
+        browserClose.setOnClickListener(v -> toggleWeb());
+        // Android 15+ draws edge-to-edge when targeting the new SDK. Keep the
+        // browser toolbar below the status icons instead of painting underneath them.
+        if (Build.VERSION.SDK_INT >= 35) {
+            final int baseHeight = browserClose.getLayoutParams().height;
+            final int baseTopMargin = ((android.widget.LinearLayout.LayoutParams)
+                    browserClose.getLayoutParams()).topMargin;
+            browserClose.setOnApplyWindowInsetsListener((v, insets) -> {
+                int topInset = insets.getInsets(android.view.WindowInsets.Type.statusBars()).top;
+                android.widget.LinearLayout.LayoutParams params =
+                        (android.widget.LinearLayout.LayoutParams) v.getLayoutParams();
+                params.height = baseHeight;
+                params.topMargin = baseTopMargin + topInset;
+                v.setLayoutParams(params);
+                return insets;
+            });
+            browserClose.requestApplyInsets();
+        }
     }
 
     /** Создание WebView при первом развороте браузера. */
@@ -537,6 +588,10 @@ public class MainActivity extends Activity {
                         android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         webView.getSettings().setJavaScriptEnabled(true);
         webView.getSettings().setDomStorageEnabled(true);
+        // RuStore has a few fixed-width controls on app pages; use the page viewport
+        // and scale wide content down so install buttons and metadata stay within the WebView.
+        webView.getSettings().setUseWideViewPort(true);
+        webView.getSettings().setLoadWithOverviewMode(true);
         webView.setBackgroundColor(0xFFFFFFFF);
         webView.setWebViewClient(new android.webkit.WebViewClient() {
             @Override
@@ -633,14 +688,40 @@ public class MainActivity extends Activity {
         w.loadData(html, "text/html; charset=utf-8", "utf-8");
     }
 
-    /** Разворот/сворачивание браузера. При первом развороте — каталог. */
+    /** Разворот/сворачивание браузера. В открытом состоянии он занимает весь экран приложения. */
     void toggleWeb() {
         webUp = !webUp;
-        if (webUp) createWeb(); // ленивая инициализация браузера
-        browserBox.setVisibility(webUp ? View.VISIBLE : View.GONE);
-        webToggle.setText(webUp ? "Свернуть браузер  ▴" : "Браузер RuStore  ▾");
-        if (webUp && webView.getUrl() == null) {
-            webView.loadUrl("https://www.rustore.ru/catalog");
+        if (webUp) {
+            createWeb(); // ленивая инициализация браузера
+            findViewById(R.id.content).setVisibility(View.GONE);
+            webToggle.setVisibility(View.GONE);
+            findViewById(R.id.madeBy).setVisibility(View.GONE);
+
+            android.widget.LinearLayout.LayoutParams params =
+                    (android.widget.LinearLayout.LayoutParams) browserBox.getLayoutParams();
+            params.width = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
+            params.height = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
+            params.weight = 0;
+            params.setMargins(0, 0, 0, 0);
+            browserBox.setLayoutParams(params);
+            browserBox.setBackgroundColor(0xFFFFFFFF);
+            browserBox.setVisibility(View.VISIBLE);
+            if (Build.VERSION.SDK_INT >= 35) findViewById(R.id.browserClose).requestApplyInsets();
+            if (webView.getUrl() == null) webView.loadUrl("https://www.rustore.ru/catalog");
+        } else {
+            browserBox.setVisibility(View.GONE);
+            android.widget.LinearLayout.LayoutParams params =
+                    (android.widget.LinearLayout.LayoutParams) browserBox.getLayoutParams();
+            params.width = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
+            params.height = 0;
+            params.weight = 3;
+            params.setMargins(dp(12), 0, dp(12), dp(4));
+            browserBox.setLayoutParams(params);
+            browserBox.setBackgroundResource(R.drawable.bg_card);
+            findViewById(R.id.content).setVisibility(View.VISIBLE);
+            webToggle.setVisibility(View.VISIBLE);
+            findViewById(R.id.madeBy).setVisibility(View.VISIBLE);
+            webToggle.setText("Браузер RuStore  ▾");
         }
     }
 
@@ -690,22 +771,88 @@ public class MainActivity extends Activity {
             JSONObject body = response.optJSONObject("body");
             org.json.JSONArray content = body == null ? null : body.optJSONArray("content");
             final List<JSONObject> candidates = new ArrayList<>();
+            final java.util.Set<String> seenPackages = new java.util.HashSet<>();
             if (content != null) {
                 for (int i = 0; i < content.length(); i++) {
                     JSONObject item = content.optJSONObject(i);
-                    if (item != null && item.optLong("appId", 0) > 0
-                            && !item.optString("packageName", "").isEmpty()) candidates.add(item);
+                    String packageName = item == null ? "" : item.optString("packageName", "").trim();
+                    if (item != null && item.optLong("appId", 0) > 0 && !packageName.isEmpty()
+                            && seenPackages.add(packageName.toLowerCase(java.util.Locale.ROOT))) {
+                        candidates.add(item);
+                    }
                 }
             }
             if (packageQuery) {
                 candidates.sort((a, b) -> Integer.compare(
                         packageDistance(query, a.optString("packageName", "")),
                         packageDistance(query, b.optString("packageName", ""))));
+            } else {
+                final String normalizedQuery = normalizeCatalogText(query);
+                candidates.removeIf(item -> !matchesCatalogQuery(normalizedQuery,
+                        item.optString("appName", ""), item.optString("packageName", "")));
+                candidates.sort((a, b) -> Integer.compare(
+                        catalogSearchScore(normalizedQuery, b), catalogSearchScore(normalizedQuery, a)));
+                if (candidates.size() > 12)
+                    candidates.subList(12, candidates.size()).clear();
             }
             ui.post(() -> showCatalogCandidates(query, candidates));
         } catch (Exception e) {
             lookupFailed(e);
         }
+    }
+
+    /** Normalize Russian/Latin VK spellings and punctuation for strict catalog relevance. */
+    private static String normalizeCatalogText(String value) {
+        if (value == null) return "";
+        String normalized = Normalizer.normalize(value.toLowerCase(java.util.Locale.ROOT)
+                .replace('ё', 'е'), Normalizer.Form.NFD).replaceAll("\\p{M}+", "");
+        normalized = normalized.replace("вконтакте", "vk").replace("вк", "vk");
+        return normalized.replaceAll("[^\\p{L}\\p{N}]+", " ").trim();
+    }
+
+    private static String[] catalogQueryTerms(String normalizedQuery) {
+        return normalizedQuery == null || normalizedQuery.isEmpty()
+                ? new String[0] : normalizedQuery.split("\\s+");
+    }
+
+    private static boolean hasCatalogTerm(String normalizedText, String term) {
+        if (normalizedText == null || normalizedText.isEmpty()) return false;
+        for (String token : normalizedText.split("\\s+")) {
+            if (token.equals(term)) return true;
+            // RuStore often writes VK as the start of «ВКонтакте» in one word.
+            if ("vk".equals(term) && token.startsWith("vk")) return true;
+            if (term.length() >= 3 && token.contains(term)) return true;
+        }
+        return false;
+    }
+
+    private static boolean matchesCatalogQuery(String normalizedQuery, String appName, String packageName) {
+        String name = normalizeCatalogText(appName);
+        String pkg = normalizeCatalogText(packageName);
+        String[] terms = catalogQueryTerms(normalizedQuery);
+        if (terms.length == 0) return false;
+        for (String term : terms)
+            if (!hasCatalogTerm(name, term) && !hasCatalogTerm(pkg, term)) return false;
+        return true;
+    }
+
+    private static int catalogSearchScore(String normalizedQuery, JSONObject item) {
+        String name = normalizeCatalogText(item.optString("appName", ""));
+        String pkg = normalizeCatalogText(item.optString("packageName", ""));
+        String compactQuery = normalizedQuery.replace(" ", "");
+        String compactName = name.replace(" ", "");
+        String compactPkg = pkg.replace(" ", "");
+        int score = 0;
+        if (compactName.equals(compactQuery)) score += 10000;
+        else if (compactName.startsWith(compactQuery)) score += 6000;
+        else if (compactName.contains(compactQuery)) score += 3500;
+        if (compactPkg.equals(compactQuery)) score += 2500;
+        else if (compactPkg.startsWith(compactQuery)) score += 1500;
+        for (String term : catalogQueryTerms(normalizedQuery)) {
+            if (hasCatalogTerm(name, term)) score += 500;
+            else if (hasCatalogTerm(pkg, term)) score += 250;
+        }
+        return score;
     }
 
     /** У package-поиска ранжируем похожие packageName выше случайных совпадений по ключевым словам. */
@@ -740,23 +887,136 @@ public class MainActivity extends Activity {
             return;
         }
 
-        String[] labels = new String[candidates.size()];
-        for (int i = 0; i < candidates.size(); i++) {
-            JSONObject item = candidates.get(i);
-            String packageName = item.optString("packageName", "");
-            String app = item.optString("appName", "").trim();
-            if (app.isEmpty()) app = packageName;
-            String downloads = item.optString("roundedDownloadsText", "");
-            labels[i] = app + "\n" + packageName
-                    + (downloads.isEmpty() ? "" : "  ·  " + downloads);
-        }
         status("Найдено приложений: " + candidates.size() + " · выбери нужное по названию и пакету");
-        new AlertDialog.Builder(this)
-                .setTitle("Результаты поиска: " + query)
-                .setItems(labels, (dialog, which) ->
-                        loadAppByPackage(candidates.get(which).optString("packageName")))
-                .setNegativeButton("Отмена", null)
-                .show();
+        View content = getLayoutInflater().inflate(R.layout.dialog_catalog_results, null);
+        TextView subtitle = content.findViewById(R.id.catalogDialogSubtitle);
+        subtitle.setText("Запрос: «" + query + "»  ·  найдено: " + candidates.size());
+        android.widget.ListView results = content.findViewById(R.id.catalogResultsList);
+        results.setAdapter(new CatalogResultsAdapter(candidates));
+
+        Dialog dialog = new Dialog(this);
+        dialog.setContentView(content);
+        dialog.setCanceledOnTouchOutside(true);
+        content.findViewById(R.id.catalogDialogCancel).setOnClickListener(v -> dialog.dismiss());
+        results.setOnItemClickListener((parent, view, position, id) -> {
+            String selectedPackage = candidates.get(position).optString("packageName", "");
+            dialog.dismiss();
+            loadAppByPackage(selectedPackage);
+        });
+        dialog.show();
+        android.view.Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0x00000000));
+            android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+            int width = Math.min(metrics.widthPixels - dp(32), dp(560));
+            int height = Math.min(metrics.heightPixels - dp(96), dp(720));
+            window.setLayout(Math.max(dp(280), width), Math.max(dp(360), height));
+            window.setDimAmount(0.68f);
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        }
+    }
+
+    private int dp(float value) {
+        return (int) (value * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    private class CatalogResultsAdapter extends android.widget.BaseAdapter {
+        private final List<JSONObject> items;
+        CatalogResultsAdapter(List<JSONObject> items) { this.items = items; }
+        @Override public int getCount() { return items.size(); }
+        @Override public JSONObject getItem(int position) { return items.get(position); }
+        @Override public long getItemId(int position) { return position; }
+
+        @Override public View getView(int position, View convertView, android.view.ViewGroup parent) {
+            View row = convertView == null
+                    ? getLayoutInflater().inflate(R.layout.item_catalog_result, parent, false)
+                    : convertView;
+            JSONObject item = getItem(position);
+            String packageName = item.optString("packageName", "");
+            String name = item.optString("appName", "").trim();
+            if (name.isEmpty()) name = packageName;
+            String downloads = item.optString("roundedDownloadsText", "").trim();
+
+            TextView avatar = row.findViewById(R.id.catalogResultAvatar);
+            ImageView icon = row.findViewById(R.id.catalogResultIcon);
+            avatar.setText(name.isEmpty() ? "?"
+                    : name.substring(0, 1).toUpperCase(java.util.Locale.ROOT));
+            avatar.setVisibility(View.VISIBLE);
+            icon.setImageDrawable(null);
+            icon.setTag(packageName);
+            icon.setVisibility(View.GONE);
+            String iconUrl = catalogIconUrl(item);
+            loadCatalogIcon(packageName, iconUrl, icon, avatar);
+
+            ((TextView) row.findViewById(R.id.catalogResultName)).setText(name);
+            ((TextView) row.findViewById(R.id.catalogResultPackage)).setText(packageName);
+            TextView downloadsView = row.findViewById(R.id.catalogResultDownloads);
+            if (downloads.isEmpty()) {
+                downloadsView.setVisibility(View.GONE);
+            } else {
+                downloadsView.setVisibility(View.VISIBLE);
+                downloadsView.setText("Загрузок: " + downloads);
+            }
+            return row;
+        }
+    }
+
+    private static String catalogIconUrl(JSONObject item) {
+        String[] keys = {"iconUrl", "iconURL", "iconLink", "appIconUrl"};
+        for (String key : keys) {
+            String url = item.optString(key, "").trim();
+            if (url.startsWith("https://") || url.startsWith("http://")) return url;
+        }
+        Object icon = item.opt("icon");
+        if (icon instanceof String) {
+            String url = ((String) icon).trim();
+            if (url.startsWith("https://") || url.startsWith("http://")) return url;
+        } else if (icon instanceof JSONObject) {
+            JSONObject iconObject = (JSONObject) icon;
+            for (String key : new String[] {"url", "iconUrl", "src"}) {
+                String url = iconObject.optString(key, "").trim();
+                if (url.startsWith("https://") || url.startsWith("http://")) return url;
+            }
+        }
+        return "";
+    }
+
+    private void loadCatalogIcon(String packageName, String iconUrl, ImageView target, TextView fallback) {
+        if (packageName.isEmpty()) return;
+        Bitmap cached = CATALOG_ICON_CACHE.get(packageName);
+        if (cached != null) {
+            target.setImageBitmap(cached);
+            target.setVisibility(View.VISIBLE);
+            fallback.setVisibility(View.GONE);
+            return;
+        }
+        if (!CATALOG_ICON_REQUESTS.add(packageName)) return;
+        CATALOG_ICON_EXECUTOR.execute(() -> {
+            Bitmap bitmap = null;
+            String resolvedUrl = iconUrl;
+            try {
+                // Search results may omit iconUrl; fall back to the full app record.
+                if (resolvedUrl.isEmpty()) {
+                    JSONObject response = api("GET", API + "/overallInfo/" + packageName, null);
+                    JSONObject body = response.optJSONObject("body");
+                    if (body != null) resolvedUrl = catalogIconUrl(body);
+                }
+                if (resolvedUrl.startsWith("https://") || resolvedUrl.startsWith("http://")) {
+                    try (InputStream stream = openStream(resolvedUrl, 12000)) {
+                        bitmap = BitmapFactory.decodeStream(stream);
+                    }
+                }
+            } catch (Exception ignored) {}
+            if (bitmap != null) CATALOG_ICON_CACHE.put(packageName, bitmap);
+            final Bitmap result = bitmap;
+            ui.post(() -> {
+                if (result != null && packageName.equals(target.getTag())) {
+                    target.setImageBitmap(result);
+                    target.setVisibility(View.VISIBLE);
+                    fallback.setVisibility(View.GONE);
+                }
+            });
+        });
     }
 
     private void loadAppByPackage(String packageName) {

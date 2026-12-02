@@ -72,6 +72,20 @@ public class SettingsActivity extends Activity {
                     Toast.LENGTH_SHORT).show();
         });
 
+        Switch linkHandler = findViewById(R.id.linkHandlerSwitch);
+        boolean interceptLinks = getSharedPreferences("cfg", MODE_PRIVATE)
+                .getBoolean("linkHandlerEnabled", true);
+        linkHandler.setChecked(interceptLinks);
+        setLinkHandlerEnabled(interceptLinks);
+        linkHandler.setOnCheckedChangeListener((CompoundButton sw, boolean on) -> {
+            getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                    .putBoolean("linkHandlerEnabled", on).apply();
+            setLinkHandlerEnabled(on);
+            Toast.makeText(SettingsActivity.this,
+                    on ? "Перехват ссылок RuStore включён" : "Перехват ссылок RuStore выключен",
+                    Toast.LENGTH_SHORT).show();
+        });
+
         findViewById(R.id.exclusionsRow).setOnClickListener(v -> Exclusions.showDialog(this));
         View hiddenRow = findViewById(R.id.hiddenRow);
         if (hiddenRow != null) hiddenRow.setOnClickListener(v -> Exclusions.showHiddenDialog(this));
@@ -159,6 +173,15 @@ public class SettingsActivity extends Activity {
                         "Одновременных загрузок: " + count, Toast.LENGTH_SHORT).show();
             }
         });
+    }
+
+    private void setLinkHandlerEnabled(boolean enabled) {
+        android.content.ComponentName alias = new android.content.ComponentName(
+                this, MainActivity.LINK_HANDLER_ALIAS);
+        getPackageManager().setComponentEnabledSetting(alias,
+                enabled ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                        : PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                PackageManager.DONT_KILL_APP);
     }
 
     private void refreshChips(int[] ids, int[] hours, int sel) {
