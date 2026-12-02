@@ -64,6 +64,14 @@ public class MainActivity extends Activity {
     static final Pattern P_SHARED_LINK = Pattern.compile("(?i)(?:https?://(?:www\\.)?rustore\\.ru/catalog/app/|https?://apps\\.rustore\\.ru/app/|rustore://apps\\.rustore\\.ru/app/)([A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+)+)");
     static final Pattern P_PKG = Pattern.compile("^[a-zA-Z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+)+$");
     static final String LINK_HANDLER_ALIAS = "ru.rustoredl.LinkHandlerActivity";
+    private static final android.util.LruCache<String, Bitmap> CATALOG_ICON_CACHE =
+            new android.util.LruCache<String, Bitmap>(4 * 1024 * 1024) {
+                @Override protected int sizeOf(String key, Bitmap value) { return value.getByteCount(); }
+            };
+    private static final java.util.Set<String> CATALOG_ICON_REQUESTS =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+    private static final java.util.concurrent.ExecutorService CATALOG_ICON_EXECUTOR =
+            java.util.concurrent.Executors.newFixedThreadPool(3);
 
     static MainActivity instance;
 
@@ -544,7 +552,25 @@ public class MainActivity extends Activity {
         // первый запуск Chromium-движка тяжёлый, на холодном старте под
         // нагрузкой он может подвесить UI-поток и дать ANR
         webToggle.setOnClickListener(v -> toggleWeb());
-        findViewById(R.id.browserClose).setOnClickListener(v -> toggleWeb());
+        View browserClose = findViewById(R.id.browserClose);
+        browserClose.setOnClickListener(v -> toggleWeb());
+        // Android 15+ draws edge-to-edge when targeting the new SDK. Keep the
+        // browser toolbar below the status icons instead of painting underneath them.
+        if (Build.VERSION.SDK_INT >= 35) {
+            final int baseHeight = browserClose.getLayoutParams().height;
+            final int baseTopMargin = ((android.widget.LinearLayout.LayoutParams)
+                    browserClose.getLayoutParams()).topMargin;
+            browserClose.setOnApplyWindowInsetsListener((v, insets) -> {
+                int topInset = insets.getInsets(android.view.WindowInsets.Type.statusBars()).top;
+                android.widget.LinearLayout.LayoutParams params =
+                        (android.widget.LinearLayout.LayoutParams) v.getLayoutParams();
+                params.height = baseHeight;
+                params.topMargin = baseTopMargin + topInset;
+                v.setLayoutParams(params);
+                return insets;
+            });
+            browserClose.requestApplyInsets();
+        }
     }
 
     /** Создание WebView при первом развороте браузера. */
@@ -680,6 +706,7 @@ public class MainActivity extends Activity {
             browserBox.setLayoutParams(params);
             browserBox.setBackgroundColor(0xFFFFFFFF);
             browserBox.setVisibility(View.VISIBLE);
+            if (Build.VERSION.SDK_INT >= 35) findViewById(R.id.browserClose).requestApplyInsets();
             if (webView.getUrl() == null) webView.loadUrl("https://www.rustore.ru/catalog");
         } else {
             browserBox.setVisibility(View.GONE);
@@ -909,8 +936,18 @@ public class MainActivity extends Activity {
             String name = item.optString("appName", "").trim();
             if (name.isEmpty()) name = packageName;
             String downloads = item.optString("roundedDownloadsText", "").trim();
-            ((TextView) row.findViewById(R.id.catalogResultAvatar)).setText(
-                    name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase(java.util.Locale.ROOT));
+
+            TextView avatar = row.findViewById(R.id.catalogResultAvatar);
+            ImageView icon = row.findViewById(R.id.catalogResultIcon);
+            avatar.setText(name.isEmpty() ? "?"
+                    : name.substring(0, 1).toUpperCase(java.util.Locale.ROOT));
+            avatar.setVisibility(View.VISIBLE);
+            icon.setImageDrawable(null);
+            icon.setTag(packageName);
+            icon.setVisibility(View.GONE);
+            String iconUrl = catalogIconUrl(item);
+            loadCatalogIcon(packageName, iconUrl, icon, avatar);
+
             ((TextView) row.findViewById(R.id.catalogResultName)).setText(name);
             ((TextView) row.findViewById(R.id.catalogResultPackage)).setText(packageName);
             TextView downloadsView = row.findViewById(R.id.catalogResultDownloads);
@@ -922,6 +959,64 @@ public class MainActivity extends Activity {
             }
             return row;
         }
+    }
+
+    private static String catalogIconUrl(JSONObject item) {
+        String[] keys = {"iconUrl", "iconURL", "iconLink", "appIconUrl"};
+        for (String key : keys) {
+            String url = item.optString(key, "").trim();
+            if (url.startsWith("https://") || url.startsWith("http://")) return url;
+        }
+        Object icon = item.opt("icon");
+        if (icon instanceof String) {
+            String url = ((String) icon).trim();
+            if (url.startsWith("https://") || url.startsWith("http://")) return url;
+        } else if (icon instanceof JSONObject) {
+            JSONObject iconObject = (JSONObject) icon;
+            for (String key : new String[] {"url", "iconUrl", "src"}) {
+                String url = iconObject.optString(key, "").trim();
+                if (url.startsWith("https://") || url.startsWith("http://")) return url;
+            }
+        }
+        return "";
+    }
+
+    private void loadCatalogIcon(String packageName, String iconUrl, ImageView target, TextView fallback) {
+        if (packageName.isEmpty()) return;
+        Bitmap cached = CATALOG_ICON_CACHE.get(packageName);
+        if (cached != null) {
+            target.setImageBitmap(cached);
+            target.setVisibility(View.VISIBLE);
+            fallback.setVisibility(View.GONE);
+            return;
+        }
+        if (!CATALOG_ICON_REQUESTS.add(packageName)) return;
+        CATALOG_ICON_EXECUTOR.execute(() -> {
+            Bitmap bitmap = null;
+            String resolvedUrl = iconUrl;
+            try {
+                // Search results may omit iconUrl; fall back to the full app record.
+                if (resolvedUrl.isEmpty()) {
+                    JSONObject response = api("GET", API + "/overallInfo/" + packageName, null);
+                    JSONObject body = response.optJSONObject("body");
+                    if (body != null) resolvedUrl = catalogIconUrl(body);
+                }
+                if (resolvedUrl.startsWith("https://") || resolvedUrl.startsWith("http://")) {
+                    try (InputStream stream = openStream(resolvedUrl, 12000)) {
+                        bitmap = BitmapFactory.decodeStream(stream);
+                    }
+                }
+            } catch (Exception ignored) {}
+            if (bitmap != null) CATALOG_ICON_CACHE.put(packageName, bitmap);
+            final Bitmap result = bitmap;
+            ui.post(() -> {
+                if (result != null && packageName.equals(target.getTag())) {
+                    target.setImageBitmap(result);
+                    target.setVisibility(View.VISIBLE);
+                    fallback.setVisibility(View.GONE);
+                }
+            });
+        });
     }
 
     private void loadAppByPackage(String packageName) {
