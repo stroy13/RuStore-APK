@@ -48,6 +48,7 @@ import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -543,6 +544,7 @@ public class MainActivity extends Activity {
         // первый запуск Chromium-движка тяжёлый, на холодном старте под
         // нагрузкой он может подвесить UI-поток и дать ANR
         webToggle.setOnClickListener(v -> toggleWeb());
+        findViewById(R.id.browserClose).setOnClickListener(v -> toggleWeb());
     }
 
     /** Создание WebView при первом развороте браузера. */
@@ -560,6 +562,10 @@ public class MainActivity extends Activity {
                         android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         webView.getSettings().setJavaScriptEnabled(true);
         webView.getSettings().setDomStorageEnabled(true);
+        // RuStore has a few fixed-width controls on app pages; use the page viewport
+        // and scale wide content down so install buttons and metadata stay within the WebView.
+        webView.getSettings().setUseWideViewPort(true);
+        webView.getSettings().setLoadWithOverviewMode(true);
         webView.setBackgroundColor(0xFFFFFFFF);
         webView.setWebViewClient(new android.webkit.WebViewClient() {
             @Override
@@ -656,14 +662,39 @@ public class MainActivity extends Activity {
         w.loadData(html, "text/html; charset=utf-8", "utf-8");
     }
 
-    /** Разворот/сворачивание браузера. При первом развороте — каталог. */
+    /** Разворот/сворачивание браузера. В открытом состоянии он занимает весь экран приложения. */
     void toggleWeb() {
         webUp = !webUp;
-        if (webUp) createWeb(); // ленивая инициализация браузера
-        browserBox.setVisibility(webUp ? View.VISIBLE : View.GONE);
-        webToggle.setText(webUp ? "Свернуть браузер  ▴" : "Браузер RuStore  ▾");
-        if (webUp && webView.getUrl() == null) {
-            webView.loadUrl("https://www.rustore.ru/catalog");
+        if (webUp) {
+            createWeb(); // ленивая инициализация браузера
+            findViewById(R.id.content).setVisibility(View.GONE);
+            webToggle.setVisibility(View.GONE);
+            findViewById(R.id.madeBy).setVisibility(View.GONE);
+
+            android.widget.LinearLayout.LayoutParams params =
+                    (android.widget.LinearLayout.LayoutParams) browserBox.getLayoutParams();
+            params.width = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
+            params.height = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
+            params.weight = 0;
+            params.setMargins(0, 0, 0, 0);
+            browserBox.setLayoutParams(params);
+            browserBox.setBackgroundColor(0xFFFFFFFF);
+            browserBox.setVisibility(View.VISIBLE);
+            if (webView.getUrl() == null) webView.loadUrl("https://www.rustore.ru/catalog");
+        } else {
+            browserBox.setVisibility(View.GONE);
+            android.widget.LinearLayout.LayoutParams params =
+                    (android.widget.LinearLayout.LayoutParams) browserBox.getLayoutParams();
+            params.width = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
+            params.height = 0;
+            params.weight = 3;
+            params.setMargins(dp(12), 0, dp(12), dp(4));
+            browserBox.setLayoutParams(params);
+            browserBox.setBackgroundResource(R.drawable.bg_card);
+            findViewById(R.id.content).setVisibility(View.VISIBLE);
+            webToggle.setVisibility(View.VISIBLE);
+            findViewById(R.id.madeBy).setVisibility(View.VISIBLE);
+            webToggle.setText("Браузер RuStore  ▾");
         }
     }
 
@@ -713,22 +744,88 @@ public class MainActivity extends Activity {
             JSONObject body = response.optJSONObject("body");
             org.json.JSONArray content = body == null ? null : body.optJSONArray("content");
             final List<JSONObject> candidates = new ArrayList<>();
+            final java.util.Set<String> seenPackages = new java.util.HashSet<>();
             if (content != null) {
                 for (int i = 0; i < content.length(); i++) {
                     JSONObject item = content.optJSONObject(i);
-                    if (item != null && item.optLong("appId", 0) > 0
-                            && !item.optString("packageName", "").isEmpty()) candidates.add(item);
+                    String packageName = item == null ? "" : item.optString("packageName", "").trim();
+                    if (item != null && item.optLong("appId", 0) > 0 && !packageName.isEmpty()
+                            && seenPackages.add(packageName.toLowerCase(java.util.Locale.ROOT))) {
+                        candidates.add(item);
+                    }
                 }
             }
             if (packageQuery) {
                 candidates.sort((a, b) -> Integer.compare(
                         packageDistance(query, a.optString("packageName", "")),
                         packageDistance(query, b.optString("packageName", ""))));
+            } else {
+                final String normalizedQuery = normalizeCatalogText(query);
+                candidates.removeIf(item -> !matchesCatalogQuery(normalizedQuery,
+                        item.optString("appName", ""), item.optString("packageName", "")));
+                candidates.sort((a, b) -> Integer.compare(
+                        catalogSearchScore(normalizedQuery, b), catalogSearchScore(normalizedQuery, a)));
+                if (candidates.size() > 12)
+                    candidates.subList(12, candidates.size()).clear();
             }
             ui.post(() -> showCatalogCandidates(query, candidates));
         } catch (Exception e) {
             lookupFailed(e);
         }
+    }
+
+    /** Normalize Russian/Latin VK spellings and punctuation for strict catalog relevance. */
+    private static String normalizeCatalogText(String value) {
+        if (value == null) return "";
+        String normalized = Normalizer.normalize(value.toLowerCase(java.util.Locale.ROOT)
+                .replace('ё', 'е'), Normalizer.Form.NFD).replaceAll("\\p{M}+", "");
+        normalized = normalized.replace("вконтакте", "vk").replace("вк", "vk");
+        return normalized.replaceAll("[^\\p{L}\\p{N}]+", " ").trim();
+    }
+
+    private static String[] catalogQueryTerms(String normalizedQuery) {
+        return normalizedQuery == null || normalizedQuery.isEmpty()
+                ? new String[0] : normalizedQuery.split("\\s+");
+    }
+
+    private static boolean hasCatalogTerm(String normalizedText, String term) {
+        if (normalizedText == null || normalizedText.isEmpty()) return false;
+        for (String token : normalizedText.split("\\s+")) {
+            if (token.equals(term)) return true;
+            // RuStore often writes VK as the start of «ВКонтакте» in one word.
+            if ("vk".equals(term) && token.startsWith("vk")) return true;
+            if (term.length() >= 3 && token.contains(term)) return true;
+        }
+        return false;
+    }
+
+    private static boolean matchesCatalogQuery(String normalizedQuery, String appName, String packageName) {
+        String name = normalizeCatalogText(appName);
+        String pkg = normalizeCatalogText(packageName);
+        String[] terms = catalogQueryTerms(normalizedQuery);
+        if (terms.length == 0) return false;
+        for (String term : terms)
+            if (!hasCatalogTerm(name, term) && !hasCatalogTerm(pkg, term)) return false;
+        return true;
+    }
+
+    private static int catalogSearchScore(String normalizedQuery, JSONObject item) {
+        String name = normalizeCatalogText(item.optString("appName", ""));
+        String pkg = normalizeCatalogText(item.optString("packageName", ""));
+        String compactQuery = normalizedQuery.replace(" ", "");
+        String compactName = name.replace(" ", "");
+        String compactPkg = pkg.replace(" ", "");
+        int score = 0;
+        if (compactName.equals(compactQuery)) score += 10000;
+        else if (compactName.startsWith(compactQuery)) score += 6000;
+        else if (compactName.contains(compactQuery)) score += 3500;
+        if (compactPkg.equals(compactQuery)) score += 2500;
+        else if (compactPkg.startsWith(compactQuery)) score += 1500;
+        for (String term : catalogQueryTerms(normalizedQuery)) {
+            if (hasCatalogTerm(name, term)) score += 500;
+            else if (hasCatalogTerm(pkg, term)) score += 250;
+        }
+        return score;
     }
 
     /** У package-поиска ранжируем похожие packageName выше случайных совпадений по ключевым словам. */

@@ -340,7 +340,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="3dp"
-                            android:text="Показывать RuStoreDL при открытии или отправке ссылки на приложение"
+                            android:text="Управляет только открытием ссылок; отправка ссылки в RuStoreDL доступна всегда"
                             android:textColor="@color/textTertiary"
                             android:textSize="12sp"/>
                     </LinearLayout>
