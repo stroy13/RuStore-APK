@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag matching AndroidManifest.xml versionName (for example v2.6)
+        description: Release tag matching AndroidManifest.xml versionName (for example v2.7)
         required: true
         type: string
       publish_release:
