@@ -39,6 +39,9 @@ public final class SecurityUtil {
             "xPZ60xFS0KfUtEAahP4IevLdlOUNCVXRfH1dMzPp5BE=", // leaf: *.rustore.ru
             "rk2I2etvSahZka3FPKyvABNS0NJaDCduKDeQ5Vvg/Xs=", // intermediate: HARICA
             "aTyaprJFs7AmFjd1CGPq22wkihblLW9LyQyGu/MtcEI=", // root: HARICA
+            "BEeqSxjEi56NsW6RgJKG3Sfv1qULqA0whOuecLqOHco=", // Russian Trusted Sub CA (legacy)
+            "N7la4XONxMaWYRRHFWaf25yT562zNjQi3rYcDzrPZcE=", // Russian Trusted Sub CA (2024)
+            "ArgiDAcHKNt3HZrFnlRSHE7drSGng7smz98ZwdsPrjc=", // Russian Trusted Root CA
     };
 
     public static boolean rooted = false;
@@ -137,8 +140,8 @@ public final class SecurityUtil {
 
 
     /**
-     * Доверенный менеджер: если leaf-сертификат сервера имеет наш пин — доверяем
-     * (ключ сервера зафиксирован, CA-проверка избыточна); иначе — обычная проверка цепочки.
+     * Доверенный менеджер: если сертификат в цепочке сервера имеет наш SPKI-пин
+     * (leaf/intermediate/root) — доверяем закреплённой цепочке; иначе проверяем системным CA.
      */
     private static X509ExtendedTrustManager pinnedManager() throws Exception {
         TrustManagerFactory tmf = TrustManagerFactory.getInstance(
@@ -169,14 +172,14 @@ public final class SecurityUtil {
 
             @Override
             public void checkServerTrusted(X509Certificate[] chain, String auth) throws CertificateException {
-                if (chain != null && chain.length > 0 && pinMatch(chain[0])) return;
+                if (pinMatch(chain)) return;
                 base.checkServerTrusted(chain, auth);
             }
 
             @Override
             public void checkServerTrusted(X509Certificate[] chain, String auth, Socket socket)
                     throws CertificateException {
-                if (chain != null && chain.length > 0 && pinMatch(chain[0])) return;
+                if (isRustoreHost(peerHost(socket)) && pinMatch(chain)) return;
                 if (extendedBase != null) extendedBase.checkServerTrusted(chain, auth, socket);
                 else base.checkServerTrusted(chain, auth);
             }
@@ -184,7 +187,7 @@ public final class SecurityUtil {
             @Override
             public void checkServerTrusted(X509Certificate[] chain, String auth, SSLEngine engine)
                     throws CertificateException {
-                if (chain != null && chain.length > 0 && pinMatch(chain[0])) return;
+                if (isRustoreHost(engine == null ? null : engine.getPeerHost()) && pinMatch(chain)) return;
                 if (extendedBase != null) extendedBase.checkServerTrusted(chain, auth, engine);
                 else base.checkServerTrusted(chain, auth);
             }
@@ -193,7 +196,7 @@ public final class SecurityUtil {
              * X509TrustManagerExtensions discovers this overload reflectively. */
             public List<X509Certificate> checkServerTrusted(X509Certificate[] chain, String auth, String host)
                     throws CertificateException {
-                if (chain != null && chain.length > 0 && pinMatch(chain[0]))
+                if (isRustoreHost(host) && pinMatch(chain))
                     return Arrays.asList(chain);
                 return new android.net.http.X509TrustManagerExtensions(base)
                         .checkServerTrusted(chain, auth, host);
@@ -206,14 +209,33 @@ public final class SecurityUtil {
         };
     }
 
-    private static boolean pinMatch(X509Certificate cert) {
-        try {
-            // publicKey.getEncoded() для X.509 = SubjectPublicKeyInfo (DER)
-            byte[] spki = cert.getPublicKey().getEncoded();
-            String h = Base64.encodeToString(
-                    MessageDigest.getInstance("SHA-256").digest(spki), Base64.NO_WRAP);
-            for (String p : TLS_PINS) if (p.equals(h)) return true;
-        } catch (Exception ignore) {}
+    private static boolean isRustoreHost(String host) {
+        if (host == null) return false;
+        host = host.toLowerCase(java.util.Locale.ROOT);
+        return host.equals("rustore.ru") || host.endsWith(".rustore.ru");
+    }
+
+    private static String peerHost(Socket socket) {
+        if (socket instanceof javax.net.ssl.SSLSocket) {
+            javax.net.ssl.SSLSession session = ((javax.net.ssl.SSLSocket) socket).getHandshakeSession();
+            if (session != null) return session.getPeerHost();
+        }
+        return null;
+    }
+
+    /** Accept a chain when any certificate SPKI is pinned (leaf, intermediate, or root). */
+    private static boolean pinMatch(X509Certificate[] chain) {
+        if (chain == null) return false;
+        for (X509Certificate cert : chain) {
+            if (cert == null) continue;
+            try {
+                // publicKey.getEncoded() для X.509 = SubjectPublicKeyInfo (DER)
+                byte[] spki = cert.getPublicKey().getEncoded();
+                String h = Base64.encodeToString(
+                        MessageDigest.getInstance("SHA-256").digest(spki), Base64.NO_WRAP);
+                for (String p : TLS_PINS) if (p.equals(h)) return true;
+            } catch (Exception ignore) {}
+        }
         return false;
     }
 
@@ -231,8 +253,7 @@ public final class SecurityUtil {
     public static void applyTo(java.net.HttpURLConnection c) {
         if (!(c instanceof HttpsURLConnection)) return;
         String h = c.getURL().getHost();
-        boolean rustore = h.equals("rustore.ru") || h.endsWith(".rustore.ru");
-        if (!rustore) return; // системное доверие по умолчанию
+        if (!isRustoreHost(h)) return; // системное доверие по умолчанию
         try {
             ((HttpsURLConnection) c).setSSLSocketFactory(factory());
         } catch (Exception ignore) {

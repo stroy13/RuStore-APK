@@ -4,7 +4,7 @@
 
 | Параметр | Значение |
 |---|---|
-| Версия приложения | `2.7` (`versionCode` `63`) |
+| Версия приложения | `2.7` (`versionCode` `64`) |
 | Application ID | `ru.rustoredl` |
 | Минимальная версия Android | Android 8.0 (API 26) |
 | Целевая версия | API 37 (`targetSdkVersion`) |
@@ -131,8 +131,8 @@ TLS-пиннинг на собственный хост не распростр�
 |---|---|---|
 | Release-ключ подписи | собственный ключ для публикации (не debug); хранить вне репозитория и не передавать публично | локальный файл, исключён `.gitignore` |
 | Проверка подписи | при каждом запуске сверяет SHA-256 своего сертификата с эталоном; не совпало — APK пересобран чужим ключом, приложение не запускается | `SecurityUtil.signatureOk` |
-| TLS-pinning | соединения доверяют серверу, только если leaf-сертификат имеет наш SPKI-пин; иначе — стандартная проверка цепочки. MITM-прокси (Charles и т.п.) не проходят | `SecurityUtil`, `res/xml/network_security_config.xml` |
-| Запрет cleartext + только системные CA | пользовательские CA не принимаются, HTTP запрещён | network_security_config |
+| TLS-pinning | для RuStore проверяются SPKI-пины leaf/intermediate/root сертификатов (HARICA и Russian Trusted CA); для остальных хостов применяется системная hostname-aware проверка цепочки. MITM-прокси не проходят | `SecurityUtil`, `res/xml/network_security_config.xml` |
+| Запрет cleartext + системная проверка CA | HTTP запрещён; непинованные сертификаты проверяются системным хранилищем, без отключения проверки цепочки | network_security_config |
 | R8-обфускация | внутренние классы/методы переименованы (карта — `mapping.txt`); в dex не осталось имён вроде `signatureOk`/`discoverVerCode` | `proguard-rules.pro` |
 | Анти-отладка | watchdog каждые 3 сек: подключён отладчик → процесс убивается | `SecurityUtil.startWatchdog` |
 | Анти-хуки | детект Xposed/Frida (файлы + классы) → запуск блокируется; root → предупреждение | `SecurityUtil.hookedEnvironment` |
