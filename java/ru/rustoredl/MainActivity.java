@@ -1173,7 +1173,11 @@ public class MainActivity extends Activity {
             dlThread = Thread.currentThread();
             dlActive = true;
             File part = new File(ctx.getCacheDir(), "rustore_dl.zip.part");
+            File zip = new File(ctx.getCacheDir(), "rustore_dl.zip");
             try {
+                // Never append a new app download to leftovers from an earlier failed request.
+                if (part.exists() && !part.delete()) throw new Exception("Не удалось очистить временную загрузку");
+                if (zip.exists() && !zip.delete()) throw new Exception("Не удалось очистить предыдущий архив");
                 JSONObject r = RuStoreApi.request(ctx, "POST", API + "/download-link",
                         new JSONObject().put("appId", appId).put("firstInstall", true),
                         s -> ui.status(s));
@@ -1181,13 +1185,19 @@ public class MainActivity extends Activity {
                 ui.status("Скачиваю…");
                 downloadControlled(apkUrl, part, ui);
 
-                File zip = new File(ctx.getCacheDir(), "rustore_dl.zip");
-                part.renameTo(zip);
+                if (!part.isFile() || part.length() == 0)
+                    throw new Exception("RuStore вернул пустой файл загрузки");
+                if (!part.renameTo(zip))
+                    throw new Exception("Не удалось подготовить файл загрузки RuStore");
                 dlActive = false;
                 ui.status("Распаковываю…");
-                List<File> apks = extractApks(ctx, zip);
-                zip.delete();
-                if (apks.isEmpty()) throw new Exception("в архиве нет APK");
+                List<File> apks;
+                try {
+                    apks = extractApks(ctx, zip);
+                } finally {
+                    zip.delete();
+                }
+                if (apks.isEmpty()) throw new Exception("RuStore-файл не содержит APK");
 
                 int extractedMinSdk = apkMinSdk(ctx, apks);
                 int requiredSdk = extractedMinSdk > 0 ? extractedMinSdk : catalogMinSdk;
@@ -1823,28 +1833,44 @@ public class MainActivity extends Activity {
 
     static List<File> extractApks(Context ctx, File zip) throws Exception {
         File dir = new File(ctx.getCacheDir(), "install");
-        dir.mkdirs();
+        if (!dir.exists() && !dir.mkdirs()) throw new Exception("Не удалось создать временную папку для APK");
         // Не чистим общий каталог: история и параллельные обновления могут ссылаться на его файлы.
         String prefix = "download_" + System.currentTimeMillis() + "_" + System.nanoTime();
         List<File> out = new ArrayList<>();
-        ZipFile z = new ZipFile(zip);
+        ZipFile z;
         try {
+            z = new ZipFile(zip);
+        } catch (java.io.IOException invalidArchive) {
+            throw new Exception("Файл загрузки RuStore не является корректным APK или ZIP-архивом", invalidArchive);
+        }
+        boolean standaloneApk;
+        try {
+            // APK сам является ZIP-файлом. RuStore может вернуть непосредственно APK,
+            // а не ZIP-контейнер со вложенными .apk (например, для одиночной сборки).
+            standaloneApk = z.getEntry("AndroidManifest.xml") != null;
             int n = 0;
             java.util.Enumeration<? extends ZipEntry> en = z.entries();
             while (en.hasMoreElements()) {
                 ZipEntry e = en.nextElement();
                 if (e.isDirectory()) continue;
-                if (!e.getName().toLowerCase().endsWith(".apk")) continue;
+                if (!e.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".apk")) continue;
                 File f = new File(dir, prefix + (out.isEmpty() ? "_base" : "_split" + (++n)) + ".apk");
-                InputStream in = z.getInputStream(e);
-                FileOutputStream fo = new FileOutputStream(f);
-                copy(in, fo);
-                fo.close();
-                in.close();
+                try (InputStream in = z.getInputStream(e); FileOutputStream fo = new FileOutputStream(f)) {
+                    copy(in, fo);
+                }
                 out.add(f);
             }
         } finally {
             z.close();
+        }
+        if (out.isEmpty() && standaloneApk) {
+            // Скопировать в .apk с уникальным именем: история и PackageInstaller
+            // работают с этим файлом уже после удаления временного контейнера.
+            File apk = new File(dir, prefix + "_base.apk");
+            try (InputStream in = new FileInputStream(zip); FileOutputStream fo = new FileOutputStream(apk)) {
+                copy(in, fo);
+            }
+            out.add(apk);
         }
         return out;
     }
