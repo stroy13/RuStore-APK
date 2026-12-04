@@ -84,7 +84,7 @@ public class MainActivity extends Activity {
     boolean webUp = false;               // браузер развёрнут?
     Object backCb;                       // OnBackInvokedCallback (API 33+)
     Button findBtn, dlBtn, pauseBtn, cancelBtn;
-    CheckBox saveCopyCb;
+    CheckBox saveCopyCb, preferWithoutSplitsCb;
     ProgressBar progress, dlProgress;
     TextView statusTv, dlStatusTv, nameTv, devTv, metaTv, pkgTv;
     OtaChecker.Info otaInfo;
@@ -170,6 +170,7 @@ public class MainActivity extends Activity {
         findBtn = findViewById(R.id.find);
         dlBtn = findViewById(R.id.download);
         saveCopyCb = findViewById(R.id.saveCopy);
+        preferWithoutSplitsCb = findViewById(R.id.preferWithoutSplits);
         progress = findViewById(R.id.progress);
         dlProgress = findViewById(R.id.dlProgress);
         dlProgress.setMax(10000); // шкала = 100.00%, чтобы полоса шла в ногу с процентами
@@ -216,6 +217,11 @@ public class MainActivity extends Activity {
         }
 
         saveCopyCb.setChecked(prefs.getBoolean("saveCopy", false));
+        if (preferWithoutSplitsCb != null) {
+            preferWithoutSplitsCb.setChecked(prefs.getBoolean("preferWithoutSplits", false));
+            preferWithoutSplitsCb.setOnCheckedChangeListener((btn, on) ->
+                    prefs.edit().putBoolean("preferWithoutSplits", on).apply());
+        }
         UpdatesJobService.cancelOta(this); // уведомлений нет — только диалог при запуске
         findViewById(android.R.id.content).postDelayed(() -> {
             // ВАЖНО: в checkQuiet ходит сеть — только из фонового потока,
@@ -518,6 +524,17 @@ public class MainActivity extends Activity {
         if (d.getWindow() != null)
             d.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0));
         d.show();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (preferWithoutSplitsCb != null && prefs != null) {
+            preferWithoutSplitsCb.setChecked(prefs.getBoolean("preferWithoutSplits", false));
+        }
+        if (saveCopyCb != null && prefs != null) {
+            saveCopyCb.setChecked(prefs.getBoolean("saveCopy", false));
+        }
     }
 
     @Override
@@ -1150,8 +1167,8 @@ public class MainActivity extends Activity {
         default int threads() { return 8; }
     }
 
-    /** Запрос ссылок на скачивание через API v2 с параметрами ABI, SDK и плотности экрана. */
-    static List<String> requestV2DownloadUrls(Context ctx, long appId, int appMinSdk) throws Exception {
+    /** Запрос ссылок на скачивание через API v2 с параметрами ABI, SDK, плотности экрана и withoutSplits. */
+    static List<String> requestV2DownloadUrls(Context ctx, long appId, int appMinSdk, boolean withoutSplits) throws Exception {
         JSONArray abis = new JSONArray();
         for (String abi : Build.SUPPORTED_ABIS) abis.put(abi);
         int targetSdk = Math.max(Build.VERSION.SDK_INT, appMinSdk);
@@ -1162,35 +1179,17 @@ public class MainActivity extends Activity {
                 .put("firstInstall", true)
                 .put("screenDensity", density)
                 .put("sdkVersion", targetSdk)
-                .put("withoutSplits", false)
+                .put("withoutSplits", withoutSplits)
                 .put("supportedAbis", abis);
 
-        JSONObject response = null;
-        try {
-            response = RuStoreApi.request(ctx, "POST", API + "/v2/download-link", request, null);
-        } catch (RuStoreApi.NotFound notAvailable) {
-            // Попытка с withoutSplits = true
-            try {
-                request.put("withoutSplits", true);
-                response = RuStoreApi.request(ctx, "POST", API + "/v2/download-link", request, null);
-            } catch (Exception e) {
-                throw new Exception("RuStore не предоставил ссылку на APK для Android "
-                        + UpdatesActivity.minSdkVersionName(appMinSdk) + "+", notAvailable);
-            }
-        }
+        JSONObject response = RuStoreApi.request(ctx, "POST", API + "/v2/download-link", request, null);
+        return parseDownloadUrls(response);
+    }
 
-        List<String> urls = parseDownloadUrls(response);
-        if (urls.isEmpty()) {
-            try {
-                request.put("withoutSplits", true);
-                response = RuStoreApi.request(ctx, "POST", API + "/v2/download-link", request, null);
-                urls = parseDownloadUrls(response);
-            } catch (Exception ignore) {}
-        }
-        if (urls.isEmpty()) {
-            throw new Exception("RuStore не вернул ссылку на APK для выбранной версии");
-        }
-        return urls;
+    static List<String> requestV2DownloadUrls(Context ctx, long appId, int appMinSdk) throws Exception {
+        boolean preferWithoutSplits = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE)
+                .getBoolean("preferWithoutSplits", false);
+        return requestV2DownloadUrls(ctx, appId, appMinSdk, preferWithoutSplits);
     }
 
     private static List<String> parseDownloadUrls(JSONObject response) {
@@ -1209,14 +1208,65 @@ public class MainActivity extends Activity {
         return urls;
     }
 
-    /**
-     * Разрешение ссылок на скачивание APK с серверов RuStore:
-     * 1. Сначала пробует v1 эндпоинт (прямой APK).
-     * 2. Если v1 возвращает 404 (AAB, split-APK, ChatGPT и др.) или не вернул ссылку —
-     *    запрашивает через современный v2 эндпоинт с поддержкой сплитов и ABI.
-     */
     static List<String> resolveDownloadUrls(Context ctx, long appId, int catalogMinSdk, DlUi ui)
             throws Exception {
+        boolean preferWithoutSplits = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE)
+                .getBoolean("preferWithoutSplits", false);
+        return resolveDownloadUrls(ctx, appId, catalogMinSdk, preferWithoutSplits, ui);
+    }
+
+    /**
+     * Разрешение ссылок на скачивание APK с серверов RuStore:
+     * - При preferWithoutSplits = true сначала запрашивает цельный универсальный fat-APK (withoutSplits: true),
+     *   а если сервер RuStore не предоставляет его (404 / пусто) — автоматически скачивает сплиты.
+     * - При preferWithoutSplits = false запрашивает сплиты под текущее устройство (withoutSplits: false),
+     *   с fallback на withoutSplits: true при отсутствии сплитов.
+     * - В качестве запасного варианта опрашивается устаревший эндпоинт v1 (/download-link).
+     */
+    static List<String> resolveDownloadUrls(Context ctx, long appId, int catalogMinSdk,
+                                            boolean preferWithoutSplits, DlUi ui) throws Exception {
+        Exception lastError = null;
+
+        if (preferWithoutSplits) {
+            if (ui != null) ui.status("Запрашиваю универсальный APK (без сплитов)…");
+            try {
+                List<String> urls = requestV2DownloadUrls(ctx, appId, catalogMinSdk, true);
+                if (!urls.isEmpty()) return urls;
+            } catch (Exception e) {
+                lastError = e;
+            }
+
+            // Автоматический фолбэк: цельный APK отсутствует на сервере RuStore, скачиваем сплиты
+            if (ui != null) ui.status("Универсальный APK недоступен, скачиваю сплиты…");
+            try {
+                List<String> urls = requestV2DownloadUrls(ctx, appId, catalogMinSdk, false);
+                if (!urls.isEmpty()) return urls;
+            } catch (Exception e) {
+                if (lastError == null) lastError = e;
+            }
+        } else {
+            if (ui != null) {
+                ui.status(catalogMinSdk > Build.VERSION.SDK_INT
+                        ? "Запрашиваю APK для Android " + UpdatesActivity.minSdkVersionName(catalogMinSdk) + "…"
+                        : "Запрашиваю ссылку через API v2…");
+            }
+            try {
+                List<String> urls = requestV2DownloadUrls(ctx, appId, catalogMinSdk, false);
+                if (!urls.isEmpty()) return urls;
+            } catch (Exception e) {
+                lastError = e;
+            }
+
+            // Фолбэк на цельный APK
+            try {
+                List<String> urls = requestV2DownloadUrls(ctx, appId, catalogMinSdk, true);
+                if (!urls.isEmpty()) return urls;
+            } catch (Exception e) {
+                if (lastError == null) lastError = e;
+            }
+        }
+
+        // Запасной фолбэк на устаревший эндпоинт v1 (/download-link)
         try {
             JSONObject r = RuStoreApi.request(ctx, "POST", API + "/download-link",
                     new JSONObject().put("appId", appId).put("firstInstall", true),
@@ -1228,18 +1278,16 @@ public class MainActivity extends Activity {
                 urls.add(apkUrl);
                 return urls;
             }
-        } catch (RuStoreApi.NotFound notInV1) {
-            // v1 вернул 404 — это норма для приложений со сплитами/AAB, переходим к v2
         } catch (Exception e) {
-            // сетевой сбой — пробуем v2 перед тем как сдаться
+            if (lastError == null) lastError = e;
         }
 
-        if (ui != null) {
-            ui.status(catalogMinSdk > Build.VERSION.SDK_INT
-                    ? "Запрашиваю APK для Android " + UpdatesActivity.minSdkVersionName(catalogMinSdk) + "…"
-                    : "Запрашиваю ссылку через API v2…");
+        if (lastError instanceof RuStoreApi.NotFound || lastError == null) {
+            throw new Exception("RuStore не предоставил ссылку на APK для Android "
+                    + UpdatesActivity.minSdkVersionName(catalogMinSdk) + "+", lastError);
+        } else {
+            throw new Exception("Не удалось получить ссылку на APK: " + lastError.getMessage(), lastError);
         }
-        return requestV2DownloadUrls(ctx, appId, catalogMinSdk);
     }
 
     /** Полный цикл: ссылка → скачивание → (копия) → история → установка. */
@@ -1372,6 +1420,9 @@ public class MainActivity extends Activity {
     }
 
     private void prepareDownload() {
+        if (preferWithoutSplitsCb != null && prefs != null) {
+            prefs.edit().putBoolean("preferWithoutSplits", preferWithoutSplitsCb.isChecked()).apply();
+        }
         if (appMinSdkVersion > Build.VERSION.SDK_INT && !saveCopyCb.isChecked()) {
             saveCopyCb.setChecked(true);
         }
