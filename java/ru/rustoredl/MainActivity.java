@@ -1272,7 +1272,7 @@ public class MainActivity extends Activity {
                 if (saveCopyForTransfer) {
                     ui.status("Сохраняю копию в Загрузки…");
                     try {
-                        saved = saveToDownloads(ctx, pkg, version, apks);
+                        saved = saveToDownloads(ctx, pkg, appName, version, apks);
                     } catch (Exception copyError) {
                         android.util.Log.w("RuStoreDL", "Could not save APK copy to Downloads", copyError);
                     }
@@ -1492,20 +1492,20 @@ public class MainActivity extends Activity {
                         copy(input, output);
                         output.getFD().sync();
                     }
-                    org.json.JSONArray savedCopy = new org.json.JSONArray();
-                    if (prefs.getBoolean("saveCopy", false)) {
-                        try {
-                            savedCopy = saveToDownloads(this, getPackageName(), inf.version,
-                                    java.util.Collections.singletonList(savedApk));
-                        } catch (Exception copyError) {
-                            android.util.Log.w("RuStoreOTA", "Could not save OTA copy to Downloads", copyError);
-                        }
-                    }
                     String label = getPackageName();
                     try {
                         label = String.valueOf(getPackageManager().getApplicationLabel(
                                 getPackageManager().getApplicationInfo(getPackageName(), 0)));
                     } catch (Exception ignore) {}
+                    org.json.JSONArray savedCopy = new org.json.JSONArray();
+                    if (prefs.getBoolean("saveCopy", false)) {
+                        try {
+                            savedCopy = saveToDownloads(this, getPackageName(), label, inf.version,
+                                    java.util.Collections.singletonList(savedApk));
+                        } catch (Exception copyError) {
+                            android.util.Log.w("RuStoreOTA", "Could not save OTA copy to Downloads", copyError);
+                        }
+                    }
                     HistoryActivity.addRecord(this, getPackageName(), label, inf.version,
                             java.util.Collections.singletonList(savedApk), savedCopy);
                     apk.delete();
@@ -1788,17 +1788,25 @@ public class MainActivity extends Activity {
 
     /**
      * Сохраняет APK в общую папку «Загрузки».
-     * Один APK — файлом pkg_vВерсия.apk; split — в подпапку RuStoreDL/pkg_vВерсия/.
+     * Один APK — файлом AppName_Версия.apk; split — в подпапку RuStoreDL/AppName_Версия/.
      * Android 10+: через MediaStore (без разрешений). Android 8–9: напрямую (нужно WRITE_EXTERNAL_STORAGE).
      * Возвращает идентификаторы (content: URI или path:...) для последующего удаления.
      */
-    static JSONArray saveToDownloads(Context ctx, String pkgName, String ver, List<File> apks) throws Exception {
+    static JSONArray saveToDownloads(Context ctx, String pkgName, String appName, String ver, List<File> apks) throws Exception {
         JSONArray saved = new JSONArray();
-        String safe = pkgName.replaceAll("[^A-Za-z0-9._-]", "_");
+        String title = sanitizeFileName(appName);
+        if (title.isEmpty()) title = sanitizeFileName(pkgName);
+        if (title.isEmpty()) title = "app";
+        String cleanVer = ver == null ? "" : ver.trim();
+        if (cleanVer.startsWith("v") || cleanVer.startsWith("V")) {
+            cleanVer = cleanVer.substring(1).trim();
+        }
+        cleanVer = sanitizeFileName(cleanVer);
+        String base = cleanVer.isEmpty() ? title : (title + "_" + cleanVer);
         boolean split = apks.size() > 1;
-        String subdir = "RuStoreDL/" + safe + "_v" + ver;
+        String subdir = "RuStoreDL/" + base;
         for (File f : apks) {
-            String fname = split ? f.getName() : safe + "_v" + ver + ".apk";
+            String fname = split ? (base + "_" + f.getName()) : (base + ".apk");
             if (Build.VERSION.SDK_INT >= 29) {
                 ContentValues cv = new ContentValues();
                 cv.put(MediaStore.MediaColumns.DISPLAY_NAME, fname);
@@ -1822,6 +1830,17 @@ public class MainActivity extends Activity {
             }
         }
         return saved;
+    }
+
+    static JSONArray saveToDownloads(Context ctx, String pkgName, String ver, List<File> apks) throws Exception {
+        return saveToDownloads(ctx, pkgName, null, ver, apks);
+    }
+
+    static String sanitizeFileName(String name) {
+        if (name == null) return "";
+        String s = name.replaceAll("[/\\\\?%*:|\"<>\u0000-\u001f\u007f]", "_").trim();
+        s = s.replaceAll("^[. ]+|[. ]+$", "");
+        return s;
     }
 
     void setDlStatus(final String s) {

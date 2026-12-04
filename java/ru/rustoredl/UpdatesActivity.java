@@ -649,7 +649,7 @@ public class UpdatesActivity extends Activity {
                     || requiredSdk > android.os.Build.VERSION.SDK_INT;
             if (saveCopy) {
                 try {
-                    saved = MainActivity.saveToDownloads(ctx, in.pkg, in.newV, apks);
+                    saved = MainActivity.saveToDownloads(ctx, in.pkg, in.name, in.newV, apks);
                 } catch (Exception copyError) {
                     android.util.Log.w("RuStoreUpdates", "Could not save a Downloads copy", copyError);
                 }
