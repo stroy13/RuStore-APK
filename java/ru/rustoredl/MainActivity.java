@@ -1148,6 +1148,39 @@ public class MainActivity extends Activity {
         default int threads() { return 8; }
     }
 
+    /** Request a build suitable for the app's minSdk when the device-filtered link is unavailable. */
+    private static List<String> requestIncompatibleDownloadUrls(Context ctx, long appId, int appMinSdk)
+            throws Exception {
+        JSONArray abis = new JSONArray();
+        for (String abi : Build.SUPPORTED_ABIS) abis.put(abi);
+        JSONObject request = new JSONObject()
+                .put("appId", appId)
+                .put("screenDensity", ctx.getResources().getDisplayMetrics().densityDpi)
+                // Ask RuStore to resolve splits for the app's minimum SDK, not this older device.
+                .put("sdkVersion", Math.max(Build.VERSION.SDK_INT, appMinSdk))
+                .put("withoutSplits", false)
+                .put("supportedAbis", abis);
+        JSONObject response;
+        try {
+            response = RuStoreApi.request(ctx, "POST", API + "/v2/download-link", request, null);
+        } catch (RuStoreApi.NotFound notAvailable) {
+            throw new Exception("RuStore не предоставил ссылку на APK для Android "
+                    + UpdatesActivity.minSdkVersionName(appMinSdk) + "+", notAvailable);
+        }
+        JSONObject body = response.optJSONObject("body");
+        JSONArray links = body == null ? null : body.optJSONArray("downloadUrls");
+        List<String> urls = new ArrayList<>();
+        if (links != null) {
+            for (int i = 0; i < links.length(); i++) {
+                JSONObject link = links.optJSONObject(i);
+                String url = link == null ? "" : link.optString("url", "").trim();
+                if (url.startsWith("https://") || url.startsWith("http://")) urls.add(url);
+            }
+        }
+        if (urls.isEmpty()) throw new Exception("RuStore не вернул APK для выбранной версии Android");
+        return urls;
+    }
+
     /** Полный цикл: ссылка → скачивание → (копия) → история → установка. */
     static void performDownload(Context ctx, String pkg, String appName, long appId,
                                 String version, boolean saveCopy, int catalogMinSdk, DlUi uiRaw) {
@@ -1178,25 +1211,50 @@ public class MainActivity extends Activity {
                 // Never append a new app download to leftovers from an earlier failed request.
                 if (part.exists() && !part.delete()) throw new Exception("Не удалось очистить временную загрузку");
                 if (zip.exists() && !zip.delete()) throw new Exception("Не удалось очистить предыдущий архив");
-                JSONObject r = RuStoreApi.request(ctx, "POST", API + "/download-link",
-                        new JSONObject().put("appId", appId).put("firstInstall", true),
-                        s -> ui.status(s));
-                String apkUrl = r.getJSONObject("body").getString("apkUrl");
-                ui.status("Скачиваю…");
-                downloadControlled(apkUrl, part, ui);
-
-                if (!part.isFile() || part.length() == 0)
-                    throw new Exception("RuStore вернул пустой файл загрузки");
-                if (!part.renameTo(zip))
-                    throw new Exception("Не удалось подготовить файл загрузки RuStore");
-                dlActive = false;
-                ui.status("Распаковываю…");
-                List<File> apks;
+                List<String> apkUrls;
                 try {
-                    apks = extractApks(ctx, zip);
-                } finally {
-                    zip.delete();
+                    JSONObject r = RuStoreApi.request(ctx, "POST", API + "/download-link",
+                            new JSONObject().put("appId", appId).put("firstInstall", true),
+                            s -> ui.status(s));
+                    String apkUrl = r.optJSONObject("body") == null ? ""
+                            : r.getJSONObject("body").optString("apkUrl", "");
+                    if (apkUrl.isEmpty()) {
+                        if (catalogMinSdk > Build.VERSION.SDK_INT)
+                            throw new RuStoreApi.NotFound("download link unavailable for this device");
+                        throw new Exception("RuStore не вернул ссылку на APK");
+                    }
+                    apkUrls = new ArrayList<>();
+                    apkUrls.add(apkUrl);
+                } catch (RuStoreApi.NotFound unavailableForDevice) {
+                    if (catalogMinSdk <= Build.VERSION.SDK_INT) throw unavailableForDevice;
+                    ui.status("Запрашиваю APK для Android "
+                            + UpdatesActivity.minSdkVersionName(catalogMinSdk) + "…");
+                    apkUrls = requestIncompatibleDownloadUrls(ctx, appId, catalogMinSdk);
                 }
+
+                List<File> apks = new ArrayList<>();
+                for (int i = 0; i < apkUrls.size(); i++) {
+                    if (part.exists() && !part.delete())
+                        throw new Exception("Не удалось очистить временную загрузку");
+                    if (zip.exists() && !zip.delete())
+                        throw new Exception("Не удалось очистить предыдущий архив");
+                    ui.status(apkUrls.size() > 1
+                            ? "Скачиваю файл " + (i + 1) + " из " + apkUrls.size() + "…"
+                            : "Скачиваю…");
+                    downloadControlled(apkUrls.get(i), part, ui);
+                    if (!part.isFile() || part.length() == 0)
+                        throw new Exception("RuStore вернул пустой файл загрузки");
+                    if (!part.renameTo(zip))
+                        throw new Exception("Не удалось подготовить файл загрузки RuStore");
+                    ui.status("Распаковываю…");
+                    try {
+                        apks.addAll(extractApks(ctx, zip));
+                    } finally {
+                        zip.delete();
+                    }
+                }
+                part.delete();
+                dlActive = false;
                 if (apks.isEmpty()) throw new Exception("RuStore-файл не содержит APK");
 
                 int extractedMinSdk = apkMinSdk(ctx, apks);
@@ -1218,17 +1276,24 @@ public class MainActivity extends Activity {
                     }
                 }
                 HistoryActivity.addRecord(ctx, pkg, appName, version, apks, saved);
-                if (requiredSdk > Build.VERSION.SDK_INT) {
-                    ui.finished("Скачано · APK сохранены в "
-                            + (saved.length() > 0 ? "Загрузках и Истории" : "Истории")
-                            + " · требуется Android " + UpdatesActivity.minSdkVersionName(requiredSdk)
-                            + "+; установка на этом устройстве невозможна", true);
-                } else if (ctx.getPackageManager().canRequestPackageInstalls()) {
-                    ui.status("Устанавливаю (" + apks.size() + (apks.size() == 1 ? " файл)…" : " файлов)…"));
+                if (ctx.getPackageManager().canRequestPackageInstalls()) {
+                    String installStatus = requiredSdk > Build.VERSION.SDK_INT
+                            ? "Запускаю установщик · требуется Android "
+                                    + UpdatesActivity.minSdkVersionName(requiredSdk) + "+…"
+                            : "Устанавливаю (" + apks.size()
+                                    + (apks.size() == 1 ? " файл)…" : " файлов)…");
+                    ui.status(installStatus);
                     install(ctx, apks, pkg, version);
-                    ui.finished("Скачано · запрос отправлен установщику", true);
+                    ui.finished(requiredSdk > Build.VERSION.SDK_INT
+                            ? "Загрузка завершена · передал APK системному установщику; Android может отказать из-за версии ОС"
+                            : "Скачано · запрос отправлен установщику", true);
                 } else {
-                    ui.finished("Скачано · APK сохранены в Истории; разрешение нужно только для установки", true);
+                    String needsInstallPermission = requiredSdk > Build.VERSION.SDK_INT
+                            ? "APK сохранены; требуется Android "
+                                    + UpdatesActivity.minSdkVersionName(requiredSdk)
+                                    + "+, после разрешения RuStoreDL запустит системный установщик"
+                            : "APK сохранены в Истории; разрешение нужно только для установки";
+                    ui.finished("Скачано · " + needsInstallPermission, true);
                 }
             } catch (Cancelled c) {
                 dlActive = false;
@@ -1253,8 +1318,9 @@ public class MainActivity extends Activity {
             String required = UpdatesActivity.minSdkVersionName(appMinSdkVersion);
             new AlertDialog.Builder(this)
                     .setTitle("Требуется Android " + required + "+")
-                    .setMessage("APK можно скачать, но установить его на этом устройстве нельзя: здесь Android "
-                            + Build.VERSION.RELEASE + ". Копия будет сохранена в «Загрузки» для переноса на совместимое устройство.")
+                    .setMessage("RuStoreDL скачает APK и передаст его системному установщику. На этом устройстве Android "
+                            + Build.VERSION.RELEASE + ", а приложению требуется Android " + required
+                            + "+ — поэтому система, вероятно, откажет в установке. APK будет сохранён в «Загрузки».")
                     .setPositiveButton("Скачать APK", (d, w) -> prepareDownload())
                     .setNegativeButton("Отмена", null)
                     .show();
