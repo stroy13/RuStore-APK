@@ -8,13 +8,18 @@ import android.os.Process;
 import android.widget.Toast;
 
 import java.io.File;
+import java.net.Socket;
 import java.security.MessageDigest;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.Arrays;
+import java.util.List;
 
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.X509ExtendedTrustManager;
 import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
 
@@ -135,21 +140,63 @@ public final class SecurityUtil {
      * Доверенный менеджер: если leaf-сертификат сервера имеет наш пин — доверяем
      * (ключ сервера зафиксирован, CA-проверка избыточна); иначе — обычная проверка цепочки.
      */
-    private static X509TrustManager pinnedManager() throws Exception {
+    private static X509ExtendedTrustManager pinnedManager() throws Exception {
         TrustManagerFactory tmf = TrustManagerFactory.getInstance(
                 TrustManagerFactory.getDefaultAlgorithm());
         tmf.init((java.security.KeyStore) null); // системные корневые CA
         final X509TrustManager base = (X509TrustManager) tmf.getTrustManagers()[0];
-        return new X509TrustManager() {
+        final X509ExtendedTrustManager extendedBase = base instanceof X509ExtendedTrustManager
+                ? (X509ExtendedTrustManager) base : null;
+        return new X509ExtendedTrustManager() {
             @Override
             public void checkClientTrusted(X509Certificate[] chain, String auth) throws CertificateException {
                 base.checkClientTrusted(chain, auth);
             }
 
             @Override
+            public void checkClientTrusted(X509Certificate[] chain, String auth, Socket socket)
+                    throws CertificateException {
+                if (extendedBase != null) extendedBase.checkClientTrusted(chain, auth, socket);
+                else base.checkClientTrusted(chain, auth);
+            }
+
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String auth, SSLEngine engine)
+                    throws CertificateException {
+                if (extendedBase != null) extendedBase.checkClientTrusted(chain, auth, engine);
+                else base.checkClientTrusted(chain, auth);
+            }
+
+            @Override
             public void checkServerTrusted(X509Certificate[] chain, String auth) throws CertificateException {
-                if (chain != null && chain.length > 0 && pinMatch(chain[0])) return; // leaf зафиксирован
-                base.checkServerTrusted(chain, auth); // либо стандартная проверка цепочки
+                if (chain != null && chain.length > 0 && pinMatch(chain[0])) return;
+                base.checkServerTrusted(chain, auth);
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String auth, Socket socket)
+                    throws CertificateException {
+                if (chain != null && chain.length > 0 && pinMatch(chain[0])) return;
+                if (extendedBase != null) extendedBase.checkServerTrusted(chain, auth, socket);
+                else base.checkServerTrusted(chain, auth);
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String auth, SSLEngine engine)
+                    throws CertificateException {
+                if (chain != null && chain.length > 0 && pinMatch(chain[0])) return;
+                if (extendedBase != null) extendedBase.checkServerTrusted(chain, auth, engine);
+                else base.checkServerTrusted(chain, auth);
+            }
+
+            /** Required by Android Network Security Config for hostname-aware TLS validation.
+             * X509TrustManagerExtensions discovers this overload reflectively. */
+            public List<X509Certificate> checkServerTrusted(X509Certificate[] chain, String auth, String host)
+                    throws CertificateException {
+                if (chain != null && chain.length > 0 && pinMatch(chain[0]))
+                    return Arrays.asList(chain);
+                return new android.net.http.X509TrustManagerExtensions(base)
+                        .checkServerTrusted(chain, auth, host);
             }
 
             @Override
