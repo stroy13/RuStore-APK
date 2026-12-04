@@ -1150,28 +1150,55 @@ public class MainActivity extends Activity {
         default int threads() { return 8; }
     }
 
-    /** Request a build suitable for the app's minSdk when the device-filtered link is unavailable. */
-    private static List<String> requestIncompatibleDownloadUrls(Context ctx, long appId, int appMinSdk)
-            throws Exception {
+    /** Запрос ссылок на скачивание через API v2 с параметрами ABI, SDK и плотности экрана. */
+    static List<String> requestV2DownloadUrls(Context ctx, long appId, int appMinSdk) throws Exception {
         JSONArray abis = new JSONArray();
         for (String abi : Build.SUPPORTED_ABIS) abis.put(abi);
+        int targetSdk = Math.max(Build.VERSION.SDK_INT, appMinSdk);
+        int density = ctx.getResources().getDisplayMetrics().densityDpi;
+
         JSONObject request = new JSONObject()
                 .put("appId", appId)
-                .put("screenDensity", ctx.getResources().getDisplayMetrics().densityDpi)
-                // Ask RuStore to resolve splits for the app's minimum SDK, not this older device.
-                .put("sdkVersion", Math.max(Build.VERSION.SDK_INT, appMinSdk))
+                .put("firstInstall", true)
+                .put("screenDensity", density)
+                .put("sdkVersion", targetSdk)
                 .put("withoutSplits", false)
                 .put("supportedAbis", abis);
-        JSONObject response;
+
+        JSONObject response = null;
         try {
             response = RuStoreApi.request(ctx, "POST", API + "/v2/download-link", request, null);
         } catch (RuStoreApi.NotFound notAvailable) {
-            throw new Exception("RuStore не предоставил ссылку на APK для Android "
-                    + UpdatesActivity.minSdkVersionName(appMinSdk) + "+", notAvailable);
+            // Попытка с withoutSplits = true
+            try {
+                request.put("withoutSplits", true);
+                response = RuStoreApi.request(ctx, "POST", API + "/v2/download-link", request, null);
+            } catch (Exception e) {
+                throw new Exception("RuStore не предоставил ссылку на APK для Android "
+                        + UpdatesActivity.minSdkVersionName(appMinSdk) + "+", notAvailable);
+            }
         }
-        JSONObject body = response.optJSONObject("body");
-        JSONArray links = body == null ? null : body.optJSONArray("downloadUrls");
+
+        List<String> urls = parseDownloadUrls(response);
+        if (urls.isEmpty()) {
+            try {
+                request.put("withoutSplits", true);
+                response = RuStoreApi.request(ctx, "POST", API + "/v2/download-link", request, null);
+                urls = parseDownloadUrls(response);
+            } catch (Exception ignore) {}
+        }
+        if (urls.isEmpty()) {
+            throw new Exception("RuStore не вернул ссылку на APK для выбранной версии");
+        }
+        return urls;
+    }
+
+    private static List<String> parseDownloadUrls(JSONObject response) {
         List<String> urls = new ArrayList<>();
+        if (response == null) return urls;
+        JSONObject body = response.optJSONObject("body");
+        if (body == null) return urls;
+        JSONArray links = body.optJSONArray("downloadUrls");
         if (links != null) {
             for (int i = 0; i < links.length(); i++) {
                 JSONObject link = links.optJSONObject(i);
@@ -1179,8 +1206,40 @@ public class MainActivity extends Activity {
                 if (url.startsWith("https://") || url.startsWith("http://")) urls.add(url);
             }
         }
-        if (urls.isEmpty()) throw new Exception("RuStore не вернул APK для выбранной версии Android");
         return urls;
+    }
+
+    /**
+     * Разрешение ссылок на скачивание APK с серверов RuStore:
+     * 1. Сначала пробует v1 эндпоинт (прямой APK).
+     * 2. Если v1 возвращает 404 (AAB, split-APK, ChatGPT и др.) или не вернул ссылку —
+     *    запрашивает через современный v2 эндпоинт с поддержкой сплитов и ABI.
+     */
+    static List<String> resolveDownloadUrls(Context ctx, long appId, int catalogMinSdk, DlUi ui)
+            throws Exception {
+        try {
+            JSONObject r = RuStoreApi.request(ctx, "POST", API + "/download-link",
+                    new JSONObject().put("appId", appId).put("firstInstall", true),
+                    s -> { if (ui != null) ui.status(s); });
+            String apkUrl = r.optJSONObject("body") == null ? ""
+                    : r.getJSONObject("body").optString("apkUrl", "");
+            if (!apkUrl.isEmpty()) {
+                List<String> urls = new ArrayList<>();
+                urls.add(apkUrl);
+                return urls;
+            }
+        } catch (RuStoreApi.NotFound notInV1) {
+            // v1 вернул 404 — это норма для приложений со сплитами/AAB, переходим к v2
+        } catch (Exception e) {
+            // сетевой сбой — пробуем v2 перед тем как сдаться
+        }
+
+        if (ui != null) {
+            ui.status(catalogMinSdk > Build.VERSION.SDK_INT
+                    ? "Запрашиваю APK для Android " + UpdatesActivity.minSdkVersionName(catalogMinSdk) + "…"
+                    : "Запрашиваю ссылку через API v2…");
+        }
+        return requestV2DownloadUrls(ctx, appId, catalogMinSdk);
     }
 
     /** Полный цикл: ссылка → скачивание → (копия) → история → установка. */
@@ -1213,26 +1272,7 @@ public class MainActivity extends Activity {
                 // Never append a new app download to leftovers from an earlier failed request.
                 if (part.exists() && !part.delete()) throw new Exception("Не удалось очистить временную загрузку");
                 if (zip.exists() && !zip.delete()) throw new Exception("Не удалось очистить предыдущий архив");
-                List<String> apkUrls;
-                try {
-                    JSONObject r = RuStoreApi.request(ctx, "POST", API + "/download-link",
-                            new JSONObject().put("appId", appId).put("firstInstall", true),
-                            s -> ui.status(s));
-                    String apkUrl = r.optJSONObject("body") == null ? ""
-                            : r.getJSONObject("body").optString("apkUrl", "");
-                    if (apkUrl.isEmpty()) {
-                        if (catalogMinSdk > Build.VERSION.SDK_INT)
-                            throw new RuStoreApi.NotFound("download link unavailable for this device");
-                        throw new Exception("RuStore не вернул ссылку на APK");
-                    }
-                    apkUrls = new ArrayList<>();
-                    apkUrls.add(apkUrl);
-                } catch (RuStoreApi.NotFound unavailableForDevice) {
-                    if (catalogMinSdk <= Build.VERSION.SDK_INT) throw unavailableForDevice;
-                    ui.status("Запрашиваю APK для Android "
-                            + UpdatesActivity.minSdkVersionName(catalogMinSdk) + "…");
-                    apkUrls = requestIncompatibleDownloadUrls(ctx, appId, catalogMinSdk);
-                }
+                List<String> apkUrls = resolveDownloadUrls(ctx, appId, catalogMinSdk, ui);
 
                 List<File> apks = new ArrayList<>();
                 for (int i = 0; i < apkUrls.size(); i++) {

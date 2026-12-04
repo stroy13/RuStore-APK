@@ -4,7 +4,7 @@
 
 | Параметр | Значение |
 |---|---|
-| Версия приложения | `2.8` (`versionCode` `68`) |
+| Версия приложения | `2.8` (`versionCode` `69`) |
 | Application ID | `ru.rustoredl` |
 | Минимальная версия Android | Android 8.0 (API 26) |
 | Целевая версия | API 37 (`targetSdkVersion`) |

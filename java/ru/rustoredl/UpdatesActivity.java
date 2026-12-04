@@ -611,18 +611,22 @@ public class UpdatesActivity extends Activity {
         try {
             checkCancelled(in);
             Context ctx = getApplicationContext();
-            JSONObject response = RuStoreApi.request(ctx, "POST", MainActivity.API + "/download-link",
-                    new JSONObject().put("appId", in.appId).put("firstInstall", true), null);
-            String apkUrl = response.getJSONObject("body").getString("apkUrl");
+            List<String> apkUrls = MainActivity.resolveDownloadUrls(ctx, in.appId, in.minSdk, null);
             File work = new File(ctx.getCacheDir(), "update_downloads");
             if (!work.exists() && !work.mkdirs()) throw new IOException("не удалось создать каталог загрузки");
             String key = safeFilePart(in.pkg) + "_" + System.nanoTime();
-            zip = new File(work, key + ".zip");
-            downloadArchive(in, apkUrl, zip);
-            checkCancelled(in);
             staging = new File(work, key);
             if (!staging.mkdirs()) throw new IOException("не удалось подготовить APK");
-            List<File> extracted = extractUpdateApks(zip, staging, in);
+
+            List<File> extracted = new ArrayList<>();
+            for (int i = 0; i < apkUrls.size(); i++) {
+                checkCancelled(in);
+                File partFile = new File(work, key + "_" + i + ".zip");
+                downloadArchive(in, apkUrls.get(i), partFile);
+                checkCancelled(in);
+                extracted.addAll(extractUpdateApks(partFile, staging, in));
+                partFile.delete();
+            }
             if (extracted.isEmpty()) throw new IOException("в архиве нет APK");
 
             File installDir = new File(ctx.getCacheDir(), "install");
@@ -736,6 +740,7 @@ public class UpdatesActivity extends Activity {
     private List<File> extractUpdateApks(File archive, File staging, Info in) throws Exception {
         List<File> out = new ArrayList<>();
         try (ZipFile zip = new ZipFile(archive)) {
+            boolean standaloneApk = zip.getEntry("AndroidManifest.xml") != null;
             Enumeration<? extends ZipEntry> entries = zip.entries();
             while (entries.hasMoreElements()) {
                 checkCancelled(in);
@@ -750,6 +755,11 @@ public class UpdatesActivity extends Activity {
                         output.write(buffer, 0, n);
                     }
                 }
+                out.add(file);
+            }
+            if (out.isEmpty() && standaloneApk) {
+                File file = new File(staging, "base.apk");
+                copyFile(archive, file);
                 out.add(file);
             }
         }
