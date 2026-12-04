@@ -8,6 +8,8 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.os.Build;
 import android.os.IBinder;
 
@@ -35,6 +37,21 @@ public class DownloadService extends Service {
     String name = "";
     int curPct;
     long curDone, curTotal;
+    private Bitmap mAppIcon;
+
+    private Bitmap getAppIcon() {
+        if (mAppIcon == null || mAppIcon.isRecycled()) {
+            try {
+                mAppIcon = BitmapFactory.decodeResource(getResources(), R.mipmap.ic_launcher);
+            } catch (Exception ignore) {}
+        }
+        return mAppIcon;
+    }
+
+    @Override public void onDestroy() {
+        super.onDestroy();
+        mAppIcon = null;
+    }
 
     @Override public IBinder onBind(Intent i) { return null; }
 
@@ -127,17 +144,19 @@ public class DownloadService extends Service {
                     int doneId = pkg != null ? Math.abs(pkg.hashCode()) : DONE_ID;
                     // не пересекаться с NOTIF_ID=11
                     if (doneId == NOTIF_ID) doneId = DONE_ID + 1;
-                    nm.notify(doneId, new Notification.Builder(DownloadService.this, CH)
-                            .setSmallIcon(ok ? android.R.drawable.stat_sys_download_done
-                                             : android.R.drawable.stat_notify_error)
+                    Notification.Builder b = new Notification.Builder(DownloadService.this, CH)
+                            .setSmallIcon(R.drawable.ic_stat_notify)
+                            .setColor(0xFF4066E2)
                             .setContentTitle(ok ? "Загрузка завершена" : "Загрузка прервана")
                             .setContentText((name != null ? name + ": " : "") + msg)
                             .setStyle(new Notification.BigTextStyle().bigText(msg))
                             .setAutoCancel(true)
                             .setContentIntent(PendingIntent.getActivity(DownloadService.this, 3,
                                     getPackageManager().getLaunchIntentForPackage(getPackageName()),
-                                    PendingIntent.FLAG_IMMUTABLE))
-                            .build());
+                                    PendingIntent.FLAG_IMMUTABLE));
+                    Bitmap icon = getAppIcon();
+                    if (icon != null) b.setLargeIcon(icon);
+                    nm.notify(doneId, b.build());
                 }
                 stopForeground(true);
                 stopSelf();
@@ -169,8 +188,9 @@ public class DownloadService extends Service {
     /** Каркас уведомления: заголовок, «Пауза/Продолжить», «Отменить», тап открывает приложение. */
     private Notification.Builder bar() {
         boolean paused = MainActivity.dlPaused;
-        return new Notification.Builder(this, CH)
-                .setSmallIcon(android.R.drawable.stat_sys_download)
+        Notification.Builder b = new Notification.Builder(this, CH)
+                .setSmallIcon(R.drawable.ic_stat_notify)
+                .setColor(0xFF4066E2)
                 .setContentTitle(name)
                 .setWhen(startedAt)
                 .setShowWhen(false)
@@ -187,6 +207,9 @@ public class DownloadService extends Service {
                 .setContentIntent(PendingIntent.getActivity(this, 3,
                         getPackageManager().getLaunchIntentForPackage(getPackageName()),
                         PendingIntent.FLAG_IMMUTABLE));
+        Bitmap icon = getAppIcon();
+        if (icon != null) b.setLargeIcon(icon);
+        return b;
     }
 
     private void ensureChannel() {

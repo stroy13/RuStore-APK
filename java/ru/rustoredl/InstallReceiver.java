@@ -8,6 +8,8 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.os.Build;
 import android.util.Log;
 import android.widget.Toast;
@@ -94,13 +96,18 @@ public class InstallReceiver extends BroadcastReceiver {
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(ctx, chId)
                 : new Notification.Builder(ctx);
-        b.setSmallIcon(android.R.drawable.stat_sys_download_done)
+        b.setSmallIcon(R.drawable.ic_stat_notify)
+         .setColor(0xFF4066E2)
          .setContentTitle("Требуется подтверждение")
          .setContentText("Нажми чтобы установить обновление")
          .setStyle(new Notification.BigTextStyle().bigText("Система готова к установке обновления RuStoreDL. Нажми на это уведомление чтобы открыть окно установщика. Если не открывается — Настройки → Приложения → RuStore → «Всплывающие окна» → Разрешить."))
          .setAutoCancel(true)
          .setOngoing(false)
          .setContentIntent(pi);
+        try {
+            Bitmap large = BitmapFactory.decodeResource(ctx.getResources(), R.mipmap.ic_launcher);
+            if (large != null) b.setLargeIcon(large);
+        } catch (Exception ignore) {}
         if (Build.VERSION.SDK_INT >= 16) b.setPriority(Notification.PRIORITY_HIGH);
         nm.notify(4243, b.build());
     }
@@ -116,12 +123,17 @@ public class InstallReceiver extends BroadcastReceiver {
         Intent open = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
         PendingIntent pi = open == null ? null : PendingIntent.getActivity(ctx, 100, open, PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(ctx, chId) : new Notification.Builder(ctx);
-        b.setSmallIcon(android.R.drawable.stat_notify_error)
+        b.setSmallIcon(R.drawable.ic_stat_notify)
+         .setColor(0xFF4066E2)
          .setContentTitle("Установка не удалась")
          .setContentText(err)
          .setStyle(new Notification.BigTextStyle().bigText(err))
          .setAutoCancel(true);
         if (pi != null) b.setContentIntent(pi);
+        try {
+            Bitmap large = BitmapFactory.decodeResource(ctx.getResources(), R.mipmap.ic_launcher);
+            if (large != null) b.setLargeIcon(large);
+        } catch (Exception ignore) {}
         nm.notify(4244, b.build());
     }
 }

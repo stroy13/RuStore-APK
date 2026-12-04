@@ -12,6 +12,8 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 
 /**
  * Фоновая периодическая проверка обновлений (системный JobScheduler,
@@ -92,14 +94,19 @@ public class UpdatesJobService extends JobService {
                     .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             PendingIntent pi = PendingIntent.getActivity(this, 0, in,
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-            Notification n = new Notification.Builder(this, CHANNEL)
-                    .setSmallIcon(android.R.drawable.stat_notify_sync)
+            Notification.Builder nb = new Notification.Builder(this, CHANNEL)
+                    .setSmallIcon(R.drawable.ic_stat_notify)
+                    .setColor(0xFF4066E2)
                     .setContentTitle(title)
                     .setContentText(text)
                     .setStyle(new Notification.BigTextStyle().bigText(text))
                     .setContentIntent(pi)
-                    .setAutoCancel(true)
-                    .build();
+                    .setAutoCancel(true);
+            try {
+                Bitmap large = BitmapFactory.decodeResource(getResources(), R.mipmap.ic_launcher);
+                if (large != null) nb.setLargeIcon(large);
+            } catch (Exception ignore) {}
+            Notification n = nb.build();
             nm.notify(JOB_ID, n);
         } catch (Exception ignore) {
             // нет разрешения на уведомления — не беда
