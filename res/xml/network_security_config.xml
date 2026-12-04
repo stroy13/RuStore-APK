@@ -7,14 +7,20 @@
         </trust-anchors>
     </base-config>
 
-    <!-- жёсткий пин для всех поддоменов rustore.ru (leaf + intermediate + root).
-         При ротации сертификата обновить пины (см. README, раздел «Защита»). -->
+    <!-- Доверие сертификатам Минцифры и жёсткие пины для всех поддоменов rustore.ru (leaf + intermediate + root). -->
     <domain-config>
         <domain includeSubdomains="true">rustore.ru</domain>
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="@raw/russian_trusted_ca" />
+        </trust-anchors>
         <pin-set expiration="2028-09-01">
             <pin digest="SHA-256">xPZ60xFS0KfUtEAahP4IevLdlOUNCVXRfH1dMzPp5BE=</pin>
             <pin digest="SHA-256">rk2I2etvSahZka3FPKyvABNS0NJaDCduKDeQ5Vvg/Xs=</pin>
             <pin digest="SHA-256">aTyaprJFs7AmFjd1CGPq22wkihblLW9LyQyGu/MtcEI=</pin>
+            <pin digest="SHA-256">BEeqSxjEi56NsW6RgJKG3Sfv1qULqA0whOuecLqOHco=</pin>
+            <pin digest="SHA-256">N7la4XONxMaWYRRHFWaf25yT562zNjQi3rYcDzrPZcE=</pin>
+            <pin digest="SHA-256">ArgiDAcHKNt3HZrFnlRSHE7drSGng7smz98ZwdsPrjc=</pin>
         </pin-set>
     </domain-config>
 </network-security-config>

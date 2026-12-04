@@ -79,6 +79,7 @@ public final class RuStoreApi {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         SecurityUtil.applyTo(conn); // TLS-pinning
         conn.setRequestProperty("ruStoreVerCode", vc);
+        conn.setRequestProperty("deviceType", "mobile");
         conn.setConnectTimeout(20000);
         conn.setReadTimeout(30000);
         conn.setRequestMethod(method);

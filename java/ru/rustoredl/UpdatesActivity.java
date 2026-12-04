@@ -292,10 +292,35 @@ public class UpdatesActivity extends Activity {
     }
 
     static String minSdkVersionName(int api) {
-        if (api >= 36) return "16"; if (api >= 35) return "15"; if (api >= 34) return "14";
-        if (api >= 33) return "13"; if (api >= 32) return "12L"; if (api >= 31) return "12";
-        if (api >= 30) return "11"; if (api >= 29) return "10"; if (api >= 28) return "9";
-        if (api >= 27) return "8.1"; if (api >= 26) return "8.0";
+        if (api >= 36) return "16";
+        if (api >= 35) return "15";
+        if (api >= 34) return "14";
+        if (api >= 33) return "13";
+        if (api >= 32) return "12L";
+        if (api >= 31) return "12";
+        if (api >= 30) return "11";
+        if (api >= 29) return "10";
+        if (api >= 28) return "9";
+        if (api >= 27) return "8.1";
+        if (api >= 26) return "8.0";
+        if (api >= 25) return "7.1";
+        if (api >= 24) return "7.0";
+        if (api >= 23) return "6.0";
+        if (api >= 22) return "5.1";
+        if (api >= 21) return "5.0";
+        if (api >= 19) return "4.4";
+        if (api >= 18) return "4.3";
+        if (api >= 17) return "4.2";
+        if (api >= 16) return "4.1";
+        if (api >= 15) return "4.0.3";
+        if (api >= 14) return "4.0";
+        if (api >= 11) return "3.0";
+        if (api >= 9) return "2.3";
+        if (api >= 8) return "2.2";
+        if (api >= 7) return "2.1";
+        if (api >= 4) return "1.6";
+        if (api >= 3) return "1.5";
+        if (api >= 1) return "1.0";
         return String.valueOf(api);
     }
 
@@ -586,30 +611,44 @@ public class UpdatesActivity extends Activity {
         try {
             checkCancelled(in);
             Context ctx = getApplicationContext();
-            JSONObject response = RuStoreApi.request(ctx, "POST", MainActivity.API + "/download-link",
-                    new JSONObject().put("appId", in.appId).put("firstInstall", true), null);
-            String apkUrl = response.getJSONObject("body").getString("apkUrl");
+            List<String> apkUrls = MainActivity.resolveDownloadUrls(ctx, in.appId, in.minSdk, null);
             File work = new File(ctx.getCacheDir(), "update_downloads");
             if (!work.exists() && !work.mkdirs()) throw new IOException("не удалось создать каталог загрузки");
             String key = safeFilePart(in.pkg) + "_" + System.nanoTime();
-            zip = new File(work, key + ".zip");
-            downloadArchive(in, apkUrl, zip);
-            checkCancelled(in);
             staging = new File(work, key);
             if (!staging.mkdirs()) throw new IOException("не удалось подготовить APK");
-            List<File> extracted = extractUpdateApks(zip, staging, in);
+
+            List<File> extracted = new ArrayList<>();
+            for (int i = 0; i < apkUrls.size(); i++) {
+                checkCancelled(in);
+                File partFile = new File(work, key + "_" + i + ".zip");
+                downloadArchive(in, apkUrls.get(i), partFile);
+                checkCancelled(in);
+                extracted.addAll(extractUpdateApks(partFile, staging, in));
+                partFile.delete();
+            }
             if (extracted.isEmpty()) throw new IOException("в архиве нет APK");
 
             File installDir = new File(ctx.getCacheDir(), "install");
             if (!installDir.exists() && !installDir.mkdirs()) throw new IOException("не удалось создать хранилище APK");
             String prefix = safeFilePart(in.pkg) + "_v" + safeFilePart(in.newV)
                     + "_" + System.currentTimeMillis();
+            List<File> obbs = new ArrayList<>();
             for (int i = 0; i < extracted.size(); i++) {
                 checkCancelled(in);
                 File src = extracted.get(i);
-                File dst = new File(installDir, prefix + (i == 0 ? "_base.apk" : "_split" + i + ".apk"));
-                if (!src.renameTo(dst)) copyFile(src, dst);
-                apks.add(dst);
+                if (src.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".obb")) {
+                    File dst = new File(installDir, prefix + "_" + src.getName());
+                    if (!src.renameTo(dst)) copyFile(src, dst);
+                    obbs.add(dst);
+                } else {
+                    String splitName = MainActivity.apkSplitName(src);
+                    if (splitName == null || splitName.isEmpty()) splitName = apks.isEmpty() ? "base" : ("split" + i);
+                    File dst = new File(installDir, prefix + "_" + splitName + ".apk");
+                    if (dst.exists()) dst = new File(installDir, prefix + "_" + splitName + "_" + i + ".apk");
+                    if (!src.renameTo(dst)) copyFile(src, dst);
+                    apks.add(dst);
+                }
             }
 
             int extractedMinSdk = MainActivity.apkMinSdk(ctx, apks);
@@ -624,22 +663,27 @@ public class UpdatesActivity extends Activity {
                     || requiredSdk > android.os.Build.VERSION.SDK_INT;
             if (saveCopy) {
                 try {
-                    saved = MainActivity.saveToDownloads(ctx, in.pkg, in.newV, apks);
+                    saved = MainActivity.saveToDownloads(ctx, in.pkg, in.name, in.newV, apks, obbs);
                 } catch (Exception copyError) {
                     android.util.Log.w("RuStoreUpdates", "Could not save a Downloads copy", copyError);
                 }
             }
-            HistoryActivity.addRecord(ctx, in.pkg, in.name, in.newV, apks, saved);
+            List<File> allFiles = new ArrayList<>(apks);
+            allFiles.addAll(obbs);
+            HistoryActivity.addRecord(ctx, in.pkg, in.name, in.newV, allFiles, saved);
 
             if (requiredSdk > android.os.Build.VERSION.SDK_INT) {
                 in.minSdk = requiredSdk;
                 in.requiresNewerAndroid = true;
-                result = "Скачано · APK сохранены в "
+                result = "Скачано · файлы сохранены в "
                         + (saved.length() > 0 ? "Загрузках и Истории" : "Истории")
                         + " · требуется Android " + minSdkVersionName(requiredSdk)
                         + "+; установка на этом устройстве невозможна";
             } else if (ctx.getPackageManager().canRequestPackageInstalls()) {
                 try {
+                    if (!obbs.isEmpty()) {
+                        MainActivity.installObbFiles(ctx, in.pkg, obbs);
+                    }
                     MainActivity.install(ctx, apks, in.pkg, in.newV);
                     result = "Скачано · запрос отправлен установщику";
                 } catch (Exception installError) {
@@ -711,20 +755,47 @@ public class UpdatesActivity extends Activity {
     private List<File> extractUpdateApks(File archive, File staging, Info in) throws Exception {
         List<File> out = new ArrayList<>();
         try (ZipFile zip = new ZipFile(archive)) {
+            boolean standaloneApk = zip.getEntry("AndroidManifest.xml") != null;
             Enumeration<? extends ZipEntry> entries = zip.entries();
+            int n = 0;
             while (entries.hasMoreElements()) {
                 checkCancelled(in);
                 ZipEntry entry = entries.nextElement();
-                if (entry.isDirectory() || !entry.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".apk")) continue;
-                File file = new File(staging, out.isEmpty() ? "base.apk" : "split" + out.size() + ".apk");
-                try (InputStream input = zip.getInputStream(entry); FileOutputStream output = new FileOutputStream(file)) {
-                    byte[] buffer = new byte[64 * 1024];
-                    int n;
-                    while ((n = input.read(buffer)) != -1) {
-                        checkCancelled(in);
-                        output.write(buffer, 0, n);
+                if (entry.isDirectory()) continue;
+                String lower = entry.getName().toLowerCase(java.util.Locale.ROOT);
+                if (lower.endsWith(".apk")) {
+                    File file = new File(staging, "temp_" + (++n) + ".apk");
+                    try (InputStream input = zip.getInputStream(entry); FileOutputStream output = new FileOutputStream(file)) {
+                        byte[] buffer = new byte[64 * 1024];
+                        int count;
+                        while ((count = input.read(buffer)) != -1) {
+                            checkCancelled(in);
+                            output.write(buffer, 0, count);
+                        }
                     }
+                    String splitName = MainActivity.apkSplitName(file);
+                    if (splitName == null || splitName.isEmpty()) splitName = out.isEmpty() ? "base" : ("split" + n);
+                    File finalFile = new File(staging, splitName + ".apk");
+                    if (finalFile.exists()) finalFile = new File(staging, splitName + "_" + n + ".apk");
+                    if (file.renameTo(finalFile)) file = finalFile;
+                    out.add(file);
+                } else if (lower.endsWith(".obb")) {
+                    String cleanName = new File(entry.getName()).getName();
+                    File file = new File(staging, cleanName);
+                    try (InputStream input = zip.getInputStream(entry); FileOutputStream output = new FileOutputStream(file)) {
+                        byte[] buffer = new byte[64 * 1024];
+                        int count;
+                        while ((count = input.read(buffer)) != -1) {
+                            checkCancelled(in);
+                            output.write(buffer, 0, count);
+                        }
+                    }
+                    out.add(file);
                 }
+            }
+            if (out.isEmpty() && standaloneApk) {
+                File file = new File(staging, "base.apk");
+                copyFile(archive, file);
                 out.add(file);
             }
         }

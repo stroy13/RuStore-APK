@@ -77,7 +77,19 @@ public class HistoryActivity extends Activity {
         final String ver = rec == null ? null : rec.optString("version", null);
         new Thread(() -> {
             try {
-                MainActivity.install(a, fs, pkg, ver);
+                List<File> apks = new ArrayList<>();
+                List<File> obbs = new ArrayList<>();
+                for (File f : fs) {
+                    if (f.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".obb")) {
+                        obbs.add(f);
+                    } else {
+                        apks.add(f);
+                    }
+                }
+                if (!obbs.isEmpty()) {
+                    MainActivity.installObbFiles(a, pkg, obbs);
+                }
+                MainActivity.install(a, apks, pkg, ver);
             } catch (Exception e) {
                 a.runOnUiThread(() -> Toast.makeText(a, "Ошибка: " + e.getMessage(), Toast.LENGTH_LONG).show());
             }

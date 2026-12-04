@@ -72,6 +72,17 @@ public class SettingsActivity extends Activity {
                     Toast.LENGTH_SHORT).show();
         });
 
+        Switch preferWithoutSplits = findViewById(R.id.preferWithoutSplitsSwitch);
+        preferWithoutSplits.setChecked(getSharedPreferences("cfg", MODE_PRIVATE)
+                .getBoolean("preferWithoutSplits", false));
+        preferWithoutSplits.setOnCheckedChangeListener((CompoundButton sw, boolean on) -> {
+            getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                    .putBoolean("preferWithoutSplits", on).apply();
+            Toast.makeText(SettingsActivity.this,
+                    on ? "Запрос универсального APK включён" : "Запрос универсального APK выключен (скачивание сплитов)",
+                    Toast.LENGTH_SHORT).show();
+        });
+
         Switch linkHandler = findViewById(R.id.linkHandlerSwitch);
         boolean interceptLinks = getSharedPreferences("cfg", MODE_PRIVATE)
                 .getBoolean("linkHandlerEnabled", true);

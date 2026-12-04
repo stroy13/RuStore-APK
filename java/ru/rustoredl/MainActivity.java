@@ -38,6 +38,7 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -50,11 +51,15 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
 
 public class MainActivity extends Activity {
 
@@ -84,7 +89,7 @@ public class MainActivity extends Activity {
     boolean webUp = false;               // браузер развёрнут?
     Object backCb;                       // OnBackInvokedCallback (API 33+)
     Button findBtn, dlBtn, pauseBtn, cancelBtn;
-    CheckBox saveCopyCb;
+    CheckBox saveCopyCb, preferWithoutSplitsCb;
     ProgressBar progress, dlProgress;
     TextView statusTv, dlStatusTv, nameTv, devTv, metaTv, pkgTv;
     OtaChecker.Info otaInfo;
@@ -103,6 +108,7 @@ public class MainActivity extends Activity {
     int appMinSdkVersion;
 
     private static int minAndroidMajorToApi(int major) {
+        if (major >= 19) return major;
         switch (major) {
             case 16: return 36;
             case 15: return 35;
@@ -116,6 +122,7 @@ public class MainActivity extends Activity {
             case 7: return 24;
             case 6: return 23;
             case 5: return 21;
+            case 4: return 19;
             default: return 0;
         }
     }
@@ -168,6 +175,7 @@ public class MainActivity extends Activity {
         findBtn = findViewById(R.id.find);
         dlBtn = findViewById(R.id.download);
         saveCopyCb = findViewById(R.id.saveCopy);
+        preferWithoutSplitsCb = findViewById(R.id.preferWithoutSplits);
         progress = findViewById(R.id.progress);
         dlProgress = findViewById(R.id.dlProgress);
         dlProgress.setMax(10000); // шкала = 100.00%, чтобы полоса шла в ногу с процентами
@@ -214,6 +222,11 @@ public class MainActivity extends Activity {
         }
 
         saveCopyCb.setChecked(prefs.getBoolean("saveCopy", false));
+        if (preferWithoutSplitsCb != null) {
+            preferWithoutSplitsCb.setChecked(prefs.getBoolean("preferWithoutSplits", false));
+            preferWithoutSplitsCb.setOnCheckedChangeListener((btn, on) ->
+                    prefs.edit().putBoolean("preferWithoutSplits", on).apply());
+        }
         UpdatesJobService.cancelOta(this); // уведомлений нет — только диалог при запуске
         findViewById(android.R.id.content).postDelayed(() -> {
             // ВАЖНО: в checkQuiet ходит сеть — только из фонового потока,
@@ -516,6 +529,17 @@ public class MainActivity extends Activity {
         if (d.getWindow() != null)
             d.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0));
         d.show();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (preferWithoutSplitsCb != null && prefs != null) {
+            preferWithoutSplitsCb.setChecked(prefs.getBoolean("preferWithoutSplits", false));
+        }
+        if (saveCopyCb != null && prefs != null) {
+            saveCopyCb.setChecked(prefs.getBoolean("saveCopy", false));
+        }
     }
 
     @Override
@@ -1066,10 +1090,10 @@ public class MainActivity extends Activity {
             nameTv.setText(appName);
             devTv.setText(dev);
             String meta = "Версия: " + version + "   •   " + human(size);
-            if (minAndroid > 0)
-                meta += "   •   Android: " + minAndroid + "+";
-            else if (minSdk > 0)
-                meta += "   •   Android: " + UpdatesActivity.minSdkVersionName(minSdk) + "+";
+            int effectiveApi = appMinSdkVersion > 0 ? appMinSdkVersion
+                    : (minSdk > 0 ? minSdk : minAndroidMajorToApi(minAndroid));
+            if (effectiveApi > 0)
+                meta += "   •   Android: " + UpdatesActivity.minSdkVersionName(effectiveApi) + "+";
             if (rating > 0) meta += "   •   ★ " + rating;
             metaTv.setText(meta);
             setupWhatsNew(whatsNew, version);
@@ -1148,6 +1172,129 @@ public class MainActivity extends Activity {
         default int threads() { return 8; }
     }
 
+    /** Запрос ссылок на скачивание через API v2 с параметрами ABI, SDK, плотности экрана и withoutSplits. */
+    static List<String> requestV2DownloadUrls(Context ctx, long appId, int appMinSdk, boolean withoutSplits) throws Exception {
+        JSONArray abis = new JSONArray();
+        for (String abi : Build.SUPPORTED_ABIS) abis.put(abi);
+        int targetSdk = Math.max(Build.VERSION.SDK_INT, appMinSdk);
+        int density = ctx.getResources().getDisplayMetrics().densityDpi;
+
+        JSONObject request = new JSONObject()
+                .put("appId", appId)
+                .put("firstInstall", true)
+                .put("screenDensity", density)
+                .put("sdkVersion", targetSdk)
+                .put("withoutSplits", withoutSplits)
+                .put("supportedAbis", abis);
+
+        JSONObject response = RuStoreApi.request(ctx, "POST", API + "/v2/download-link", request, null);
+        return parseDownloadUrls(response);
+    }
+
+    static List<String> requestV2DownloadUrls(Context ctx, long appId, int appMinSdk) throws Exception {
+        boolean preferWithoutSplits = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE)
+                .getBoolean("preferWithoutSplits", false);
+        return requestV2DownloadUrls(ctx, appId, appMinSdk, preferWithoutSplits);
+    }
+
+    private static List<String> parseDownloadUrls(JSONObject response) {
+        List<String> urls = new ArrayList<>();
+        if (response == null) return urls;
+        JSONObject body = response.optJSONObject("body");
+        if (body == null) return urls;
+        JSONArray links = body.optJSONArray("downloadUrls");
+        if (links != null) {
+            for (int i = 0; i < links.length(); i++) {
+                JSONObject link = links.optJSONObject(i);
+                String url = link == null ? "" : link.optString("url", "").trim();
+                if (url.startsWith("https://") || url.startsWith("http://")) urls.add(url);
+            }
+        }
+        return urls;
+    }
+
+    static List<String> resolveDownloadUrls(Context ctx, long appId, int catalogMinSdk, DlUi ui)
+            throws Exception {
+        boolean preferWithoutSplits = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE)
+                .getBoolean("preferWithoutSplits", false);
+        return resolveDownloadUrls(ctx, appId, catalogMinSdk, preferWithoutSplits, ui);
+    }
+
+    /**
+     * Разрешение ссылок на скачивание APK с серверов RuStore:
+     * - При preferWithoutSplits = true сначала запрашивает цельный универсальный fat-APK (withoutSplits: true),
+     *   а если сервер RuStore не предоставляет его (404 / пусто) — автоматически скачивает сплиты.
+     * - При preferWithoutSplits = false запрашивает сплиты под текущее устройство (withoutSplits: false),
+     *   с fallback на withoutSplits: true при отсутствии сплитов.
+     * - В качестве запасного варианта опрашивается устаревший эндпоинт v1 (/download-link).
+     */
+    static List<String> resolveDownloadUrls(Context ctx, long appId, int catalogMinSdk,
+                                            boolean preferWithoutSplits, DlUi ui) throws Exception {
+        Exception lastError = null;
+
+        if (preferWithoutSplits) {
+            if (ui != null) ui.status("Запрашиваю универсальный APK (без сплитов)…");
+            try {
+                List<String> urls = requestV2DownloadUrls(ctx, appId, catalogMinSdk, true);
+                if (!urls.isEmpty()) return urls;
+            } catch (Exception e) {
+                lastError = e;
+            }
+
+            // Автоматический фолбэк: цельный APK отсутствует на сервере RuStore, скачиваем сплиты
+            if (ui != null) ui.status("Универсальный APK недоступен, скачиваю сплиты…");
+            try {
+                List<String> urls = requestV2DownloadUrls(ctx, appId, catalogMinSdk, false);
+                if (!urls.isEmpty()) return urls;
+            } catch (Exception e) {
+                if (lastError == null) lastError = e;
+            }
+        } else {
+            if (ui != null) {
+                ui.status(catalogMinSdk > Build.VERSION.SDK_INT
+                        ? "Запрашиваю APK для Android " + UpdatesActivity.minSdkVersionName(catalogMinSdk) + "…"
+                        : "Запрашиваю ссылку через API v2…");
+            }
+            try {
+                List<String> urls = requestV2DownloadUrls(ctx, appId, catalogMinSdk, false);
+                if (!urls.isEmpty()) return urls;
+            } catch (Exception e) {
+                lastError = e;
+            }
+
+            // Фолбэк на цельный APK
+            try {
+                List<String> urls = requestV2DownloadUrls(ctx, appId, catalogMinSdk, true);
+                if (!urls.isEmpty()) return urls;
+            } catch (Exception e) {
+                if (lastError == null) lastError = e;
+            }
+        }
+
+        // Запасной фолбэк на устаревший эндпоинт v1 (/download-link)
+        try {
+            JSONObject r = RuStoreApi.request(ctx, "POST", API + "/download-link",
+                    new JSONObject().put("appId", appId).put("firstInstall", true),
+                    s -> { if (ui != null) ui.status(s); });
+            String apkUrl = r.optJSONObject("body") == null ? ""
+                    : r.getJSONObject("body").optString("apkUrl", "");
+            if (!apkUrl.isEmpty()) {
+                List<String> urls = new ArrayList<>();
+                urls.add(apkUrl);
+                return urls;
+            }
+        } catch (Exception e) {
+            if (lastError == null) lastError = e;
+        }
+
+        if (lastError instanceof RuStoreApi.NotFound || lastError == null) {
+            throw new Exception("RuStore не предоставил ссылку на APK для Android "
+                    + UpdatesActivity.minSdkVersionName(catalogMinSdk) + "+", lastError);
+        } else {
+            throw new Exception("Не удалось получить ссылку на APK: " + lastError.getMessage(), lastError);
+        }
+    }
+
     /** Полный цикл: ссылка → скачивание → (копия) → история → установка. */
     static void performDownload(Context ctx, String pkg, String appName, long appId,
                                 String version, boolean saveCopy, int catalogMinSdk, DlUi uiRaw) {
@@ -1173,21 +1320,38 @@ public class MainActivity extends Activity {
             dlThread = Thread.currentThread();
             dlActive = true;
             File part = new File(ctx.getCacheDir(), "rustore_dl.zip.part");
+            File zip = new File(ctx.getCacheDir(), "rustore_dl.zip");
             try {
-                JSONObject r = RuStoreApi.request(ctx, "POST", API + "/download-link",
-                        new JSONObject().put("appId", appId).put("firstInstall", true),
-                        s -> ui.status(s));
-                String apkUrl = r.getJSONObject("body").getString("apkUrl");
-                ui.status("Скачиваю…");
-                downloadControlled(apkUrl, part, ui);
+                // Never append a new app download to leftovers from an earlier failed request.
+                if (part.exists() && !part.delete()) throw new Exception("Не удалось очистить временную загрузку");
+                if (zip.exists() && !zip.delete()) throw new Exception("Не удалось очистить предыдущий архив");
+                List<String> apkUrls = resolveDownloadUrls(ctx, appId, catalogMinSdk, ui);
 
-                File zip = new File(ctx.getCacheDir(), "rustore_dl.zip");
-                part.renameTo(zip);
+                List<File> apks = new ArrayList<>();
+                List<File> obbs = new ArrayList<>();
+                for (int i = 0; i < apkUrls.size(); i++) {
+                    if (part.exists() && !part.delete())
+                        throw new Exception("Не удалось очистить временную загрузку");
+                    if (zip.exists() && !zip.delete())
+                        throw new Exception("Не удалось очистить предыдущий архив");
+                    ui.status(apkUrls.size() > 1
+                            ? "Скачиваю файл " + (i + 1) + " из " + apkUrls.size() + "…"
+                            : "Скачиваю…");
+                    downloadControlled(apkUrls.get(i), part, ui);
+                    if (!part.isFile() || part.length() == 0)
+                        throw new Exception("RuStore вернул пустой файл загрузки");
+                    if (!part.renameTo(zip))
+                        throw new Exception("Не удалось подготовить файл загрузки RuStore");
+                    ui.status("Распаковываю…");
+                    try {
+                        apks.addAll(extractFiles(ctx, zip, obbs));
+                    } finally {
+                        zip.delete();
+                    }
+                }
+                part.delete();
                 dlActive = false;
-                ui.status("Распаковываю…");
-                List<File> apks = extractApks(ctx, zip);
-                zip.delete();
-                if (apks.isEmpty()) throw new Exception("в архиве нет APK");
+                if (apks.isEmpty()) throw new Exception("RuStore-файл не содержит APK");
 
                 int extractedMinSdk = apkMinSdk(ctx, apks);
                 int requiredSdk = extractedMinSdk > 0 ? extractedMinSdk : catalogMinSdk;
@@ -1195,30 +1359,46 @@ public class MainActivity extends Activity {
                         .getBoolean("allowIncompatibleDownloads", true);
                 if (requiredSdk > Build.VERSION.SDK_INT && !allowIncompatible) {
                     for (File apk : apks) apk.delete();
+                    for (File obb : obbs) obb.delete();
                     throw new Exception("Скачивание APK для более новой Android выключено в Настройках");
                 }
                 boolean saveCopyForTransfer = saveCopy || requiredSdk > Build.VERSION.SDK_INT;
                 JSONArray saved = new JSONArray();
                 if (saveCopyForTransfer) {
-                    ui.status("Сохраняю копию в Загрузки…");
+                    String savingMsg = !obbs.isEmpty()
+                            ? "Упаковываю в XAPK и сохраняю в Загрузки…"
+                            : (apks.size() > 1 ? "Упаковываю в APKS и сохраняю в Загрузки…" : "Сохраняю копию в Загрузки…");
+                    ui.status(savingMsg);
                     try {
-                        saved = saveToDownloads(ctx, pkg, version, apks);
+                        saved = saveToDownloads(ctx, pkg, appName, version, apks, obbs);
                     } catch (Exception copyError) {
-                        android.util.Log.w("RuStoreDL", "Could not save APK copy to Downloads", copyError);
+                        android.util.Log.w("RuStoreDL", "Could not save copy to Downloads", copyError);
                     }
                 }
-                HistoryActivity.addRecord(ctx, pkg, appName, version, apks, saved);
-                if (requiredSdk > Build.VERSION.SDK_INT) {
-                    ui.finished("Скачано · APK сохранены в "
-                            + (saved.length() > 0 ? "Загрузках и Истории" : "Истории")
-                            + " · требуется Android " + UpdatesActivity.minSdkVersionName(requiredSdk)
-                            + "+; установка на этом устройстве невозможна", true);
-                } else if (ctx.getPackageManager().canRequestPackageInstalls()) {
-                    ui.status("Устанавливаю (" + apks.size() + (apks.size() == 1 ? " файл)…" : " файлов)…"));
+                List<File> allFiles = new ArrayList<>(apks);
+                allFiles.addAll(obbs);
+                HistoryActivity.addRecord(ctx, pkg, appName, version, allFiles, saved);
+                if (ctx.getPackageManager().canRequestPackageInstalls()) {
+                    if (!obbs.isEmpty()) {
+                        installObbFiles(ctx, pkg, obbs);
+                    }
+                    String installStatus = requiredSdk > Build.VERSION.SDK_INT
+                            ? "Запускаю установщик · требуется Android "
+                                    + UpdatesActivity.minSdkVersionName(requiredSdk) + "+…"
+                            : "Устанавливаю (" + apks.size()
+                                    + (apks.size() == 1 ? " файл)…" : " файлов)…");
+                    ui.status(installStatus);
                     install(ctx, apks, pkg, version);
-                    ui.finished("Скачано · запрос отправлен установщику", true);
+                    ui.finished(requiredSdk > Build.VERSION.SDK_INT
+                            ? "Загрузка завершена · передал APK системному установщику; Android может отказать из-за версии ОС"
+                            : "Скачано · запрос отправлен установщику", true);
                 } else {
-                    ui.finished("Скачано · APK сохранены в Истории; разрешение нужно только для установки", true);
+                    String needsInstallPermission = requiredSdk > Build.VERSION.SDK_INT
+                            ? "Файлы сохранены; требуется Android "
+                                    + UpdatesActivity.minSdkVersionName(requiredSdk)
+                                    + "+, после разрешения RuStoreDL запустит системный установщик"
+                            : "Файлы сохранены в Истории; разрешение нужно только для установки";
+                    ui.finished("Скачано · " + needsInstallPermission, true);
                 }
             } catch (Cancelled c) {
                 dlActive = false;
@@ -1243,8 +1423,9 @@ public class MainActivity extends Activity {
             String required = UpdatesActivity.minSdkVersionName(appMinSdkVersion);
             new AlertDialog.Builder(this)
                     .setTitle("Требуется Android " + required + "+")
-                    .setMessage("APK можно скачать, но установить его на этом устройстве нельзя: здесь Android "
-                            + Build.VERSION.RELEASE + ". Копия будет сохранена в «Загрузки» для переноса на совместимое устройство.")
+                    .setMessage("RuStoreDL скачает APK и передаст его системному установщику. На этом устройстве Android "
+                            + Build.VERSION.RELEASE + ", а приложению требуется Android " + required
+                            + "+ — поэтому система, вероятно, откажет в установке. APK будет сохранён в «Загрузки».")
                     .setPositiveButton("Скачать APK", (d, w) -> prepareDownload())
                     .setNegativeButton("Отмена", null)
                     .show();
@@ -1254,6 +1435,9 @@ public class MainActivity extends Activity {
     }
 
     private void prepareDownload() {
+        if (preferWithoutSplitsCb != null && prefs != null) {
+            prefs.edit().putBoolean("preferWithoutSplits", preferWithoutSplitsCb.isChecked()).apply();
+        }
         if (appMinSdkVersion > Build.VERSION.SDK_INT && !saveCopyCb.isChecked()) {
             saveCopyCb.setChecked(true);
         }
@@ -1414,20 +1598,20 @@ public class MainActivity extends Activity {
                         copy(input, output);
                         output.getFD().sync();
                     }
-                    org.json.JSONArray savedCopy = new org.json.JSONArray();
-                    if (prefs.getBoolean("saveCopy", false)) {
-                        try {
-                            savedCopy = saveToDownloads(this, getPackageName(), inf.version,
-                                    java.util.Collections.singletonList(savedApk));
-                        } catch (Exception copyError) {
-                            android.util.Log.w("RuStoreOTA", "Could not save OTA copy to Downloads", copyError);
-                        }
-                    }
                     String label = getPackageName();
                     try {
                         label = String.valueOf(getPackageManager().getApplicationLabel(
                                 getPackageManager().getApplicationInfo(getPackageName(), 0)));
                     } catch (Exception ignore) {}
+                    org.json.JSONArray savedCopy = new org.json.JSONArray();
+                    if (prefs.getBoolean("saveCopy", false)) {
+                        try {
+                            savedCopy = saveToDownloads(this, getPackageName(), label, inf.version,
+                                    java.util.Collections.singletonList(savedApk));
+                        } catch (Exception copyError) {
+                            android.util.Log.w("RuStoreOTA", "Could not save OTA copy to Downloads", copyError);
+                        }
+                    }
                     HistoryActivity.addRecord(this, getPackageName(), label, inf.version,
                             java.util.Collections.singletonList(savedApk), savedCopy);
                     apk.delete();
@@ -1710,40 +1894,330 @@ public class MainActivity extends Activity {
 
     /**
      * Сохраняет APK в общую папку «Загрузки».
-     * Один APK — файлом pkg_vВерсия.apk; split — в подпапку RuStoreDL/pkg_vВерсия/.
+     * Один APK — файлом AppName_Версия.apk; split — в подпапку RuStoreDL/AppName_Версия/.
      * Android 10+: через MediaStore (без разрешений). Android 8–9: напрямую (нужно WRITE_EXTERNAL_STORAGE).
      * Возвращает идентификаторы (content: URI или path:...) для последующего удаления.
      */
-    static JSONArray saveToDownloads(Context ctx, String pkgName, String ver, List<File> apks) throws Exception {
+    /**
+     * Сохраняет установочные файлы в общую папку «Загрузки/RuStoreDL»:
+     * - Если есть OBB-файлы кэша -> упаковывает в единый .xapk архив с manifest.json и каталогом Android/obb/
+     * - Если приложение со сплитами (без OBB) -> упаковывает в единый .apks архив со всеми сплитами (base.apk, config.*.apk)
+     * - Если одиночный цельный APK -> сохраняет файл AppName_Версия.apk
+     *
+     * Android 10+: через MediaStore (без разрешений). Android 8–9: напрямую (нужно WRITE_EXTERNAL_STORAGE).
+     * Возвращает идентификаторы (content: URI или path:...) для последующего удаления/отслеживания.
+     */
+    static JSONArray saveToDownloads(Context ctx, String pkgName, String appName, String ver,
+                                    List<File> apks, List<File> obbs) throws Exception {
         JSONArray saved = new JSONArray();
-        String safe = pkgName.replaceAll("[^A-Za-z0-9._-]", "_");
-        boolean split = apks.size() > 1;
-        String subdir = "RuStoreDL/" + safe + "_v" + ver;
-        for (File f : apks) {
-            String fname = split ? f.getName() : safe + "_v" + ver + ".apk";
+        String title = sanitizeFileName(appName);
+        if (title.isEmpty()) title = sanitizeFileName(pkgName);
+        if (title.isEmpty()) title = "app";
+        String cleanVer = ver == null ? "" : ver.trim();
+        if (cleanVer.startsWith("v") || cleanVer.startsWith("V")) {
+            cleanVer = cleanVer.substring(1).trim();
+        }
+        cleanVer = sanitizeFileName(cleanVer);
+        String base = cleanVer.isEmpty() ? title : (title + "_" + cleanVer);
+
+        boolean hasObb = obbs != null && !obbs.isEmpty();
+        boolean isSplit = apks != null && apks.size() > 1;
+
+        File fileToSave;
+        File tempArchive = null;
+        String fname;
+        String mimeType;
+
+        File installDir = new File(ctx.getCacheDir(), "install");
+        if (!installDir.exists()) installDir.mkdirs();
+
+        if (hasObb) {
+            // Формат XAPK: содержит split/base APKs, manifest.json и директорию Android/obb/<pkg>/
+            fname = base + ".xapk";
+            mimeType = "application/octet-stream";
+            tempArchive = new File(installDir, "pack_" + System.currentTimeMillis() + "_" + System.nanoTime() + ".xapk");
+            buildXapkArchive(ctx, pkgName, appName, ver, apks, obbs, tempArchive);
+            fileToSave = tempArchive;
+        } else if (isSplit) {
+            // Формат APKS: ZIP-контейнер со всеми split-APK (base.apk, config.*.apk) для SAI, MT Manager, bundletool
+            fname = base + ".apks";
+            mimeType = "application/octet-stream";
+            tempArchive = new File(installDir, "pack_" + System.currentTimeMillis() + "_" + System.nanoTime() + ".apks");
+            buildApksArchive(apks, tempArchive);
+            fileToSave = tempArchive;
+        } else {
+            // Одиночный универсальный или обычный APK
+            fname = base + ".apk";
+            mimeType = "application/vnd.android.package-archive";
+            fileToSave = (apks != null && !apks.isEmpty()) ? apks.get(0) : null;
+        }
+
+        if (fileToSave == null || !fileToSave.isFile()) {
+            if (tempArchive != null) tempArchive.delete();
+            return saved;
+        }
+
+        try {
             if (Build.VERSION.SDK_INT >= 29) {
                 ContentValues cv = new ContentValues();
                 cv.put(MediaStore.MediaColumns.DISPLAY_NAME, fname);
-                cv.put(MediaStore.MediaColumns.MIME_TYPE, "application/vnd.android.package-archive");
-                if (split) cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/" + subdir);
+                cv.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+                cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/RuStoreDL");
                 Uri uri = ctx.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
                 if (uri == null) throw new Exception("Не удалось создать файл в Загрузках");
-                OutputStream o = ctx.getContentResolver().openOutputStream(uri);
-                copy(new FileInputStream(f), o);
-                o.close();
+                try (OutputStream o = ctx.getContentResolver().openOutputStream(uri);
+                     InputStream in = new FileInputStream(fileToSave)) {
+                    copy(in, o);
+                }
                 saved.put(uri.toString());
             } else {
-                File dir = split
-                        ? new File(Environment.getExternalStoragePublicDirectory(
-                                Environment.DIRECTORY_DOWNLOADS), subdir)
-                        : Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                dir.mkdirs();
+                File dir = new File(Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_DOWNLOADS), "RuStoreDL");
+                if (!dir.exists()) dir.mkdirs();
                 File out = new File(dir, fname);
-                copy(new FileInputStream(f), new FileOutputStream(out));
+                try (InputStream in = new FileInputStream(fileToSave);
+                     OutputStream o = new FileOutputStream(out)) {
+                    copy(in, o);
+                }
                 saved.put("path:" + out.getAbsolutePath());
+            }
+        } finally {
+            if (tempArchive != null) {
+                tempArchive.delete();
             }
         }
         return saved;
+    }
+
+    static JSONArray saveToDownloads(Context ctx, String pkgName, String appName, String ver, List<File> apks) throws Exception {
+        return saveToDownloads(ctx, pkgName, appName, ver, apks, Collections.emptyList());
+    }
+
+    static JSONArray saveToDownloads(Context ctx, String pkgName, String ver, List<File> apks) throws Exception {
+        return saveToDownloads(ctx, pkgName, null, ver, apks, Collections.emptyList());
+    }
+
+    /** Сборка ZIP-контейнера формата APKS для сторонних установщиков (SAI, MT Manager, bundletool). */
+    static void buildApksArchive(List<File> apks, File outArchive) throws Exception {
+        try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(outArchive)))) {
+            Set<String> added = new HashSet<>();
+            List<File> ordered = new ArrayList<>(apks != null ? apks : Collections.emptyList());
+            Collections.sort(ordered, (f1, f2) -> {
+                boolean b1 = "base".equals(apkSplitName(f1));
+                boolean b2 = "base".equals(apkSplitName(f2));
+                if (b1 && !b2) return -1;
+                if (!b1 && b2) return 1;
+                return f1.getName().compareTo(f2.getName());
+            });
+
+            int counter = 0;
+            for (File apk : ordered) {
+                String role = apkSplitName(apk);
+                if (role == null || role.trim().isEmpty()) {
+                    role = (counter == 0) ? "base" : ("split_" + counter);
+                }
+                String entryName = role.endsWith(".apk") ? role : (role + ".apk");
+                if (added.contains(entryName)) {
+                    String stem = entryName.endsWith(".apk")
+                            ? entryName.substring(0, entryName.length() - 4)
+                            : entryName;
+                    entryName = stem + "_" + (++counter) + ".apk";
+                }
+                added.add(entryName);
+
+                ZipEntry ze = new ZipEntry(entryName);
+                ze.setTime(apk.lastModified());
+                zos.putNextEntry(ze);
+                try (InputStream in = new FileInputStream(apk)) {
+                    copy(in, zos);
+                }
+                zos.closeEntry();
+            }
+        }
+    }
+
+    /** Сборка контейнера формата XAPK (APK-файлы + manifest.json + кэш Android/obb/<pkg>/). */
+    static void buildXapkArchive(Context ctx, String pkgName, String appName, String ver,
+                                 List<File> apks, List<File> obbs, File outArchive) throws Exception {
+        JSONObject manifest = new JSONObject();
+        manifest.put("xapk_version", 2);
+        manifest.put("package_name", pkgName != null ? pkgName : "");
+        manifest.put("name", appName != null ? appName : (pkgName != null ? pkgName : "App"));
+        manifest.put("version_name", ver != null ? ver : "");
+
+        long verCode = 1;
+        int minSdk = 26;
+        if (apks != null && !apks.isEmpty()) {
+            try {
+                android.content.pm.PackageInfo pi = ctx.getPackageManager()
+                        .getPackageArchiveInfo(apks.get(0).getAbsolutePath(), 0);
+                if (pi != null) {
+                    if (Build.VERSION.SDK_INT >= 28) verCode = pi.getLongVersionCode();
+                    else verCode = pi.versionCode;
+                    if (pi.applicationInfo != null && pi.applicationInfo.minSdkVersion > 0) {
+                        minSdk = pi.applicationInfo.minSdkVersion;
+                    }
+                }
+            } catch (Throwable ignore) {}
+        }
+        manifest.put("version_code", verCode);
+        manifest.put("min_sdk_version", minSdk);
+
+        JSONArray splitApksJson = new JSONArray();
+        Set<String> addedNames = new HashSet<>();
+        List<File> ordered = new ArrayList<>(apks != null ? apks : Collections.emptyList());
+        Collections.sort(ordered, (f1, f2) -> {
+            boolean b1 = "base".equals(apkSplitName(f1));
+            boolean b2 = "base".equals(apkSplitName(f2));
+            if (b1 && !b2) return -1;
+            if (!b1 && b2) return 1;
+            return f1.getName().compareTo(f2.getName());
+        });
+
+        List<String> apkEntryNames = new ArrayList<>();
+        int counter = 0;
+        for (File apk : ordered) {
+            String role = apkSplitName(apk);
+            if (role == null || role.trim().isEmpty()) {
+                role = (counter == 0) ? "base" : ("split_" + counter);
+            }
+            String entryName = role.endsWith(".apk") ? role : (role + ".apk");
+            if (addedNames.contains(entryName)) {
+                String stem = entryName.endsWith(".apk")
+                        ? entryName.substring(0, entryName.length() - 4)
+                        : entryName;
+                entryName = stem + "_" + (++counter) + ".apk";
+            }
+            addedNames.add(entryName);
+            apkEntryNames.add(entryName);
+
+            JSONObject apkObj = new JSONObject();
+            apkObj.put("file", entryName);
+            apkObj.put("id", role.endsWith(".apk") ? role.substring(0, role.length() - 4) : role);
+            splitApksJson.put(apkObj);
+        }
+        manifest.put("split_apks", splitApksJson);
+
+        JSONArray obbJson = new JSONArray();
+        List<String> obbEntryPaths = new ArrayList<>();
+        if (obbs != null) {
+            for (File obb : obbs) {
+                String obbName = getCleanObbName(obb, pkgName, verCode);
+                String obbPath = "Android/obb/" + (pkgName != null ? pkgName : "app") + "/" + obbName;
+                obbEntryPaths.add(obbPath);
+
+                JSONObject obbObj = new JSONObject();
+                obbObj.put("file", obbPath);
+                obbObj.put("install_location", "EXTERNAL_STORAGE");
+                obbObj.put("install_path", obbPath);
+                obbJson.put(obbObj);
+            }
+        }
+        manifest.put("obb", obbJson);
+
+        try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(outArchive)))) {
+            // 1. manifest.json
+            ZipEntry mEntry = new ZipEntry("manifest.json");
+            zos.putNextEntry(mEntry);
+            byte[] mBytes = manifest.toString(2).getBytes("UTF-8");
+            zos.write(mBytes);
+            zos.closeEntry();
+
+            // 2. APKs
+            for (int i = 0; i < ordered.size(); i++) {
+                File apk = ordered.get(i);
+                String entryName = apkEntryNames.get(i);
+                ZipEntry ze = new ZipEntry(entryName);
+                ze.setTime(apk.lastModified());
+                zos.putNextEntry(ze);
+                try (InputStream in = new FileInputStream(apk)) {
+                    copy(in, zos);
+                }
+                zos.closeEntry();
+            }
+
+            // 3. OBBs
+            if (obbs != null) {
+                for (int i = 0; i < obbs.size(); i++) {
+                    File obb = obbs.get(i);
+                    String obbPath = obbEntryPaths.get(i);
+                    ZipEntry ze = new ZipEntry(obbPath);
+                    ze.setTime(obb.lastModified());
+                    zos.putNextEntry(ze);
+                    try (InputStream in = new FileInputStream(obb)) {
+                        copy(in, zos);
+                    }
+                    zos.closeEntry();
+                }
+            }
+        }
+    }
+
+    static String getCleanObbName(File obb, String pkgName, long verCode) {
+        String name = obb.getName();
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        String clean = name;
+        if (lower.contains(".obb")) {
+            int idxMain = lower.indexOf("main.");
+            int idxPatch = lower.indexOf("patch.");
+            if (idxMain != -1) {
+                clean = name.substring(idxMain);
+            } else if (idxPatch != -1) {
+                clean = name.substring(idxPatch);
+            } else {
+                int lastUnder = name.lastIndexOf('_');
+                if (lastUnder != -1 && lastUnder + 1 < name.length()) {
+                    String cand = name.substring(lastUnder + 1);
+                    if (cand.toLowerCase(java.util.Locale.ROOT).endsWith(".obb")) {
+                        clean = cand;
+                    }
+                }
+            }
+        }
+        String clow = clean.toLowerCase(java.util.Locale.ROOT);
+        if (pkgName != null && !pkgName.isEmpty()) {
+            if ("main.obb".equals(clow)) {
+                return "main." + verCode + "." + pkgName + ".obb";
+            }
+            if ("patch.obb".equals(clow)) {
+                return "patch." + verCode + "." + pkgName + ".obb";
+            }
+            if (!clow.contains(pkgName.toLowerCase(java.util.Locale.ROOT))) {
+                if (clow.startsWith("patch.")) {
+                    return "patch." + verCode + "." + pkgName + ".obb";
+                }
+                return "main." + verCode + "." + pkgName + ".obb";
+            }
+        }
+        return clean;
+    }
+
+    /** Копирует OBB-кэш в /sdcard/Android/obb/<pkg>/ (если доступно хранилище). */
+    static void installObbFiles(Context ctx, String pkg, List<File> obbs) {
+        if (obbs == null || obbs.isEmpty() || pkg == null || pkg.isEmpty()) return;
+        try {
+            File targetDir = new File(Environment.getExternalStorageDirectory(), "Android/obb/" + pkg);
+            if (!targetDir.exists()) targetDir.mkdirs();
+            for (File obb : obbs) {
+                String obbName = getCleanObbName(obb, pkg, 1);
+                File dest = new File(targetDir, obbName);
+                if (!dest.exists() || dest.length() != obb.length()) {
+                    try (InputStream in = new FileInputStream(obb);
+                         FileOutputStream out = new FileOutputStream(dest)) {
+                        copy(in, out);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("RuStoreDL", "Could not copy OBB to Android/obb/" + pkg, t);
+        }
+    }
+
+    static String sanitizeFileName(String name) {
+        if (name == null) return "";
+        String s = name.replaceAll("[/\\\\?%*:|\"<>\u0000-\u001f\u007f]", "_").trim();
+        s = s.replaceAll("^[. ]+|[. ]+$", "");
+        return s;
     }
 
     void setDlStatus(final String s) {
@@ -1772,9 +2246,22 @@ public class MainActivity extends Activity {
         install(ctx, apks, null, null);
     }
 
-    /** Установка через системный PackageInstaller (поддерживает split-APK).
+    /** Установка через системный PackageInstaller (поддерживает split-APK, APKS и XAPK).
      *  pkg/ver едут в колбэк InstallReceiver — для автоочистки после установки. */
     static void install(Context ctx, List<File> apks, String pkg, String ver) throws Exception {
+        if (apks != null && apks.size() == 1) {
+            File single = apks.get(0);
+            String name = single.getName().toLowerCase(java.util.Locale.ROOT);
+            if (name.endsWith(".apks") || name.endsWith(".xapk") || (name.endsWith(".zip") && !name.endsWith(".apk"))) {
+                List<File> obbs = new ArrayList<>();
+                List<File> extracted = extractFiles(ctx, single, obbs);
+                if (!extracted.isEmpty()) {
+                    if (!obbs.isEmpty()) installObbFiles(ctx, pkg, obbs);
+                    install(ctx, extracted, pkg, ver);
+                    return;
+                }
+            }
+        }
         android.util.Log.d("RuStoreOTA", "install pkg=" + pkg + " ver=" + ver + " files=" + apks.size() + " ctx=" + ctx.getPackageName());
         PackageInstaller pi = ctx.getPackageManager().getPackageInstaller();
         PackageInstaller.SessionParams sp =
@@ -1822,31 +2309,201 @@ public class MainActivity extends Activity {
     }
 
     static List<File> extractApks(Context ctx, File zip) throws Exception {
+        return extractFiles(ctx, zip, null);
+    }
+
+    static List<File> extractFiles(Context ctx, File zip, List<File> outObbs) throws Exception {
         File dir = new File(ctx.getCacheDir(), "install");
-        dir.mkdirs();
+        if (!dir.exists() && !dir.mkdirs()) throw new Exception("Не удалось создать временную папку для APK");
         // Не чистим общий каталог: история и параллельные обновления могут ссылаться на его файлы.
         String prefix = "download_" + System.currentTimeMillis() + "_" + System.nanoTime();
         List<File> out = new ArrayList<>();
-        ZipFile z = new ZipFile(zip);
+        ZipFile z;
         try {
+            z = new ZipFile(zip);
+        } catch (java.io.IOException invalidArchive) {
+            throw new Exception("Файл загрузки RuStore не является корректным APK или ZIP-архивом", invalidArchive);
+        }
+        boolean standaloneApk;
+        try {
+            // APK сам является ZIP-файлом. RuStore может вернуть непосредственно APK,
+            // а не ZIP-контейнер со вложенными .apk (например, для одиночной сборки).
+            standaloneApk = z.getEntry("AndroidManifest.xml") != null;
             int n = 0;
             java.util.Enumeration<? extends ZipEntry> en = z.entries();
             while (en.hasMoreElements()) {
                 ZipEntry e = en.nextElement();
                 if (e.isDirectory()) continue;
-                if (!e.getName().toLowerCase().endsWith(".apk")) continue;
-                File f = new File(dir, prefix + (out.isEmpty() ? "_base" : "_split" + (++n)) + ".apk");
-                InputStream in = z.getInputStream(e);
-                FileOutputStream fo = new FileOutputStream(f);
-                copy(in, fo);
-                fo.close();
-                in.close();
-                out.add(f);
+                String lower = e.getName().toLowerCase(java.util.Locale.ROOT);
+                if (lower.endsWith(".apk")) {
+                    File temp = new File(dir, prefix + "_tmp_" + (++n) + ".apk");
+                    try (InputStream in = z.getInputStream(e); FileOutputStream fo = new FileOutputStream(temp)) {
+                        copy(in, fo);
+                    }
+                    String splitName = apkSplitName(temp);
+                    if (splitName == null || splitName.isEmpty()) splitName = out.isEmpty() ? "base" : ("split" + n);
+                    File finalFile = new File(dir, prefix + "_" + splitName + ".apk");
+                    if (finalFile.exists()) {
+                        finalFile = new File(dir, prefix + "_" + splitName + "_" + n + ".apk");
+                    }
+                    if (!temp.renameTo(finalFile)) {
+                        finalFile = temp;
+                    }
+                    out.add(finalFile);
+                } else if (lower.endsWith(".obb") && outObbs != null) {
+                    String cleanName = new File(e.getName()).getName();
+                    File obbFile = new File(dir, prefix + "_" + cleanName);
+                    try (InputStream in = z.getInputStream(e); FileOutputStream fo = new FileOutputStream(obbFile)) {
+                        copy(in, fo);
+                    }
+                    outObbs.add(obbFile);
+                }
             }
         } finally {
             z.close();
         }
+        if (out.isEmpty() && standaloneApk) {
+            // Скопировать в .apk с уникальным именем: история и PackageInstaller
+            // работают с этим файлом уже после удаления временного контейнера.
+            File temp = new File(dir, prefix + "_tmp.apk");
+            try (InputStream in = new FileInputStream(zip); FileOutputStream fo = new FileOutputStream(temp)) {
+                copy(in, fo);
+            }
+            String splitName = apkSplitName(temp);
+            if (splitName == null || splitName.isEmpty()) splitName = "base";
+            File finalFile = new File(dir, prefix + "_" + splitName + ".apk");
+            if (!temp.renameTo(finalFile)) {
+                finalFile = temp;
+            }
+            out.add(finalFile);
+        }
         return out;
+    }
+
+    /**
+     * Определяет назначение APK (base для основного файла либо имя сплита,
+     * например config.arm64_v8a, config.xxhdpi, config.ru и т.д.).
+     */
+    static String apkSplitName(File apk) {
+        if (apk == null || !apk.isFile()) return "base";
+        try (ZipFile zip = new ZipFile(apk)) {
+            ZipEntry entry = zip.getEntry("AndroidManifest.xml");
+            if (entry != null) {
+                try (InputStream is = zip.getInputStream(entry)) {
+                    ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                    copy(is, bo);
+                    String split = parseAxmlSplitName(bo.toByteArray());
+                    if (split != null && !split.trim().isEmpty()) {
+                        return sanitizeFileName(split.trim());
+                    }
+                }
+            }
+        } catch (Exception ignore) {}
+        // Fallback: анализ имени файла
+        String name = apk.getName().toLowerCase(java.util.Locale.ROOT);
+        if (name.contains("config.")) {
+            int start = name.indexOf("config.");
+            int end = name.indexOf(".apk", start);
+            return sanitizeFileName(end != -1 ? name.substring(start, end) : name.substring(start));
+        }
+        if (name.contains("split")) {
+            int start = name.indexOf("split");
+            int end = name.indexOf(".apk", start);
+            return sanitizeFileName(end != -1 ? name.substring(start, end) : name.substring(start));
+        }
+        return "base";
+    }
+
+    private static String parseAxmlSplitName(byte[] data) {
+        if (data == null || data.length < 8) return null;
+        int magic = getLe16(data, 0);
+        if (magic != 0x0003) return null; // RES_XML_TYPE = 0x0003
+
+        int pos = 8;
+        String[] strings = null;
+
+        while (pos + 8 <= data.length) {
+            int chunkType = getLe16(data, pos);
+            int chunkSize = getLe32(data, pos + 4);
+            if (chunkSize < 8 || pos + chunkSize > data.length) break;
+
+            if (chunkType == 0x0001) { // RES_STRING_POOL_TYPE
+                if (pos + 28 <= data.length) {
+                    int stringCount = getLe32(data, pos + 8);
+                    int flags = getLe32(data, pos + 16);
+                    boolean isUtf8 = (flags & (1 << 8)) != 0;
+                    int stringsStart = pos + getLe32(data, pos + 20);
+                    int offsetsPos = pos + 28;
+
+                    if (stringCount > 0 && stringCount < 100000 && offsetsPos + stringCount * 4 <= data.length) {
+                        strings = new String[stringCount];
+                        for (int i = 0; i < stringCount; i++) {
+                            int strOff = getLe32(data, offsetsPos + i * 4);
+                            int sPos = stringsStart + strOff;
+                            if (sPos >= 0 && sPos < data.length) {
+                                if (isUtf8) {
+                                    int l1 = data[sPos] & 0xFF;
+                                    sPos += (l1 >= 0x80) ? 2 : 1;
+                                    if (sPos < data.length) {
+                                        int l2 = data[sPos] & 0xFF;
+                                        if ((l2 & 0x80) != 0 && sPos + 1 < data.length) {
+                                            l2 = ((l2 & 0x7F) << 8) | (data[sPos + 1] & 0xFF);
+                                            sPos += 2;
+                                        } else {
+                                            sPos += 1;
+                                        }
+                                        if (sPos + l2 <= data.length) {
+                                            strings[i] = new String(data, sPos, l2, java.nio.charset.StandardCharsets.UTF_8);
+                                        }
+                                    }
+                                } else {
+                                    if (sPos + 2 <= data.length) {
+                                        int u16len = getLe16(data, sPos);
+                                        sPos += (u16len >= 0x8000) ? 4 : 2;
+                                        int byteLen = u16len * 2;
+                                        if (sPos + byteLen <= data.length) {
+                                            strings[i] = new String(data, sPos, byteLen, java.nio.charset.StandardCharsets.UTF_16LE);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (chunkType == 0x0102) { // RES_XML_START_ELEMENT_TYPE (<manifest>)
+                if (strings != null && pos + 30 <= data.length) {
+                    int attrStart = getLe16(data, pos + 24);
+                    int attrSize = getLe16(data, pos + 26);
+                    int attrCount = getLe16(data, pos + 28);
+                    int attrsBase = pos + 16 + attrStart;
+
+                    if (attrSize >= 20 && attrsBase + attrCount * attrSize <= data.length) {
+                        for (int a = 0; a < attrCount; a++) {
+                            int cur = attrsBase + a * attrSize;
+                            int nameIdx = getLe32(data, cur + 4);
+                            int rawValIdx = getLe32(data, cur + 8);
+                            if (nameIdx >= 0 && nameIdx < strings.length && "split".equals(strings[nameIdx])) {
+                                if (rawValIdx >= 0 && rawValIdx < strings.length && strings[rawValIdx] != null) {
+                                    return strings[rawValIdx];
+                                }
+                            }
+                        }
+                    }
+                }
+                return null;
+            }
+            pos += chunkSize;
+        }
+        return null;
+    }
+
+    private static int getLe16(byte[] b, int off) {
+        return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8);
+    }
+
+    private static int getLe32(byte[] b, int off) {
+        return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8)
+                | ((b[off + 2] & 0xFF) << 16) | ((b[off + 3] & 0xFF) << 24);
     }
 
     /** Резервный одноканальный путь (сервер без Range или мелкий файл). */

@@ -270,6 +270,16 @@
                         android:textColor="@color/textSecondary"
                         android:textSize="12.5sp"/>
 
+                    <CheckBox
+                        android:id="@+id/preferWithoutSplits"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:buttonTint="@color/accent"
+                        android:text="Универсальный APK (без сплитов)"
+                        android:textColor="@color/textSecondary"
+                        android:textSize="12.5sp"/>
+
                     <TextView
                         android:id="@+id/dlStatus"
                         android:layout_width="match_parent"
