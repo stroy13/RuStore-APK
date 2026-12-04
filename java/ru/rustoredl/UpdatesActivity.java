@@ -636,7 +636,10 @@ public class UpdatesActivity extends Activity {
             for (int i = 0; i < extracted.size(); i++) {
                 checkCancelled(in);
                 File src = extracted.get(i);
-                File dst = new File(installDir, prefix + (i == 0 ? "_base.apk" : "_split" + i + ".apk"));
+                String splitName = MainActivity.apkSplitName(src);
+                if (splitName == null || splitName.isEmpty()) splitName = i == 0 ? "base" : ("split" + i);
+                File dst = new File(installDir, prefix + "_" + splitName + ".apk");
+                if (dst.exists()) dst = new File(installDir, prefix + "_" + splitName + "_" + i + ".apk");
                 if (!src.renameTo(dst)) copyFile(src, dst);
                 apks.add(dst);
             }

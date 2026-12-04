@@ -1845,8 +1845,23 @@ public class MainActivity extends Activity {
         String base = cleanVer.isEmpty() ? title : (title + "_" + cleanVer);
         boolean split = apks.size() > 1;
         String subdir = "RuStoreDL/" + base;
+        java.util.Set<String> usedNames = new java.util.HashSet<>();
         for (File f : apks) {
-            String fname = split ? (base + "_" + f.getName()) : (base + ".apk");
+            String fname;
+            if (!split) {
+                fname = base + ".apk";
+            } else {
+                String partName = apkSplitName(f);
+                if (partName == null || partName.isEmpty()) partName = "base";
+                String candidate = base + "_" + partName;
+                if (usedNames.contains(candidate)) {
+                    int idx = 2;
+                    while (usedNames.contains(candidate + "_" + idx)) idx++;
+                    candidate = candidate + "_" + idx;
+                }
+                usedNames.add(candidate);
+                fname = candidate + ".apk";
+            }
             if (Build.VERSION.SDK_INT >= 29) {
                 ContentValues cv = new ContentValues();
                 cv.put(MediaStore.MediaColumns.DISPLAY_NAME, fname);
@@ -1981,11 +1996,20 @@ public class MainActivity extends Activity {
                 ZipEntry e = en.nextElement();
                 if (e.isDirectory()) continue;
                 if (!e.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".apk")) continue;
-                File f = new File(dir, prefix + (out.isEmpty() ? "_base" : "_split" + (++n)) + ".apk");
-                try (InputStream in = z.getInputStream(e); FileOutputStream fo = new FileOutputStream(f)) {
+                File temp = new File(dir, prefix + "_tmp_" + (++n) + ".apk");
+                try (InputStream in = z.getInputStream(e); FileOutputStream fo = new FileOutputStream(temp)) {
                     copy(in, fo);
                 }
-                out.add(f);
+                String splitName = apkSplitName(temp);
+                if (splitName == null || splitName.isEmpty()) splitName = out.isEmpty() ? "base" : ("split" + n);
+                File finalFile = new File(dir, prefix + "_" + splitName + ".apk");
+                if (finalFile.exists()) {
+                    finalFile = new File(dir, prefix + "_" + splitName + "_" + n + ".apk");
+                }
+                if (!temp.renameTo(finalFile)) {
+                    finalFile = temp;
+                }
+                out.add(finalFile);
             }
         } finally {
             z.close();
@@ -1993,13 +2017,145 @@ public class MainActivity extends Activity {
         if (out.isEmpty() && standaloneApk) {
             // Скопировать в .apk с уникальным именем: история и PackageInstaller
             // работают с этим файлом уже после удаления временного контейнера.
-            File apk = new File(dir, prefix + "_base.apk");
-            try (InputStream in = new FileInputStream(zip); FileOutputStream fo = new FileOutputStream(apk)) {
+            File temp = new File(dir, prefix + "_tmp.apk");
+            try (InputStream in = new FileInputStream(zip); FileOutputStream fo = new FileOutputStream(temp)) {
                 copy(in, fo);
             }
-            out.add(apk);
+            String splitName = apkSplitName(temp);
+            if (splitName == null || splitName.isEmpty()) splitName = "base";
+            File finalFile = new File(dir, prefix + "_" + splitName + ".apk");
+            if (!temp.renameTo(finalFile)) {
+                finalFile = temp;
+            }
+            out.add(finalFile);
         }
         return out;
+    }
+
+    /**
+     * Определяет назначение APK (base для основного файла либо имя сплита,
+     * например config.arm64_v8a, config.xxhdpi, config.ru и т.д.).
+     */
+    static String apkSplitName(File apk) {
+        if (apk == null || !apk.isFile()) return "base";
+        try (ZipFile zip = new ZipFile(apk)) {
+            ZipEntry entry = zip.getEntry("AndroidManifest.xml");
+            if (entry != null) {
+                try (InputStream is = zip.getInputStream(entry)) {
+                    ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                    copy(is, bo);
+                    String split = parseAxmlSplitName(bo.toByteArray());
+                    if (split != null && !split.trim().isEmpty()) {
+                        return sanitizeFileName(split.trim());
+                    }
+                }
+            }
+        } catch (Exception ignore) {}
+        // Fallback: анализ имени файла
+        String name = apk.getName().toLowerCase(java.util.Locale.ROOT);
+        if (name.contains("config.")) {
+            int start = name.indexOf("config.");
+            int end = name.indexOf(".apk", start);
+            return sanitizeFileName(end != -1 ? name.substring(start, end) : name.substring(start));
+        }
+        if (name.contains("split")) {
+            int start = name.indexOf("split");
+            int end = name.indexOf(".apk", start);
+            return sanitizeFileName(end != -1 ? name.substring(start, end) : name.substring(start));
+        }
+        return "base";
+    }
+
+    private static String parseAxmlSplitName(byte[] data) {
+        if (data == null || data.length < 8) return null;
+        int magic = getLe16(data, 0);
+        if (magic != 0x0003) return null; // RES_XML_TYPE = 0x0003
+
+        int pos = 8;
+        String[] strings = null;
+
+        while (pos + 8 <= data.length) {
+            int chunkType = getLe16(data, pos);
+            int chunkSize = getLe32(data, pos + 4);
+            if (chunkSize < 8 || pos + chunkSize > data.length) break;
+
+            if (chunkType == 0x0001) { // RES_STRING_POOL_TYPE
+                if (pos + 28 <= data.length) {
+                    int stringCount = getLe32(data, pos + 8);
+                    int flags = getLe32(data, pos + 16);
+                    boolean isUtf8 = (flags & (1 << 8)) != 0;
+                    int stringsStart = pos + getLe32(data, pos + 20);
+                    int offsetsPos = pos + 28;
+
+                    if (stringCount > 0 && stringCount < 100000 && offsetsPos + stringCount * 4 <= data.length) {
+                        strings = new String[stringCount];
+                        for (int i = 0; i < stringCount; i++) {
+                            int strOff = getLe32(data, offsetsPos + i * 4);
+                            int sPos = stringsStart + strOff;
+                            if (sPos >= 0 && sPos < data.length) {
+                                if (isUtf8) {
+                                    int l1 = data[sPos] & 0xFF;
+                                    sPos += (l1 >= 0x80) ? 2 : 1;
+                                    if (sPos < data.length) {
+                                        int l2 = data[sPos] & 0xFF;
+                                        if ((l2 & 0x80) != 0 && sPos + 1 < data.length) {
+                                            l2 = ((l2 & 0x7F) << 8) | (data[sPos + 1] & 0xFF);
+                                            sPos += 2;
+                                        } else {
+                                            sPos += 1;
+                                        }
+                                        if (sPos + l2 <= data.length) {
+                                            strings[i] = new String(data, sPos, l2, java.nio.charset.StandardCharsets.UTF_8);
+                                        }
+                                    }
+                                } else {
+                                    if (sPos + 2 <= data.length) {
+                                        int u16len = getLe16(data, sPos);
+                                        sPos += (u16len >= 0x8000) ? 4 : 2;
+                                        int byteLen = u16len * 2;
+                                        if (sPos + byteLen <= data.length) {
+                                            strings[i] = new String(data, sPos, byteLen, java.nio.charset.StandardCharsets.UTF_16LE);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (chunkType == 0x0102) { // RES_XML_START_ELEMENT_TYPE (<manifest>)
+                if (strings != null && pos + 30 <= data.length) {
+                    int attrStart = getLe16(data, pos + 24);
+                    int attrSize = getLe16(data, pos + 26);
+                    int attrCount = getLe16(data, pos + 28);
+                    int attrsBase = pos + 16 + attrStart;
+
+                    if (attrSize >= 20 && attrsBase + attrCount * attrSize <= data.length) {
+                        for (int a = 0; a < attrCount; a++) {
+                            int cur = attrsBase + a * attrSize;
+                            int nameIdx = getLe32(data, cur + 4);
+                            int rawValIdx = getLe32(data, cur + 8);
+                            if (nameIdx >= 0 && nameIdx < strings.length && "split".equals(strings[nameIdx])) {
+                                if (rawValIdx >= 0 && rawValIdx < strings.length && strings[rawValIdx] != null) {
+                                    return strings[rawValIdx];
+                                }
+                            }
+                        }
+                    }
+                }
+                return null;
+            }
+            pos += chunkSize;
+        }
+        return null;
+    }
+
+    private static int getLe16(byte[] b, int off) {
+        return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8);
+    }
+
+    private static int getLe32(byte[] b, int off) {
+        return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8)
+                | ((b[off + 2] & 0xFF) << 16) | ((b[off + 3] & 0xFF) << 24);
     }
 
     /** Резервный одноканальный путь (сервер без Range или мелкий файл). */
