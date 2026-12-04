@@ -292,10 +292,35 @@ public class UpdatesActivity extends Activity {
     }
 
     static String minSdkVersionName(int api) {
-        if (api >= 36) return "16"; if (api >= 35) return "15"; if (api >= 34) return "14";
-        if (api >= 33) return "13"; if (api >= 32) return "12L"; if (api >= 31) return "12";
-        if (api >= 30) return "11"; if (api >= 29) return "10"; if (api >= 28) return "9";
-        if (api >= 27) return "8.1"; if (api >= 26) return "8.0";
+        if (api >= 36) return "16";
+        if (api >= 35) return "15";
+        if (api >= 34) return "14";
+        if (api >= 33) return "13";
+        if (api >= 32) return "12L";
+        if (api >= 31) return "12";
+        if (api >= 30) return "11";
+        if (api >= 29) return "10";
+        if (api >= 28) return "9";
+        if (api >= 27) return "8.1";
+        if (api >= 26) return "8.0";
+        if (api >= 25) return "7.1";
+        if (api >= 24) return "7.0";
+        if (api >= 23) return "6.0";
+        if (api >= 22) return "5.1";
+        if (api >= 21) return "5.0";
+        if (api >= 19) return "4.4";
+        if (api >= 18) return "4.3";
+        if (api >= 17) return "4.2";
+        if (api >= 16) return "4.1";
+        if (api >= 15) return "4.0.3";
+        if (api >= 14) return "4.0";
+        if (api >= 11) return "3.0";
+        if (api >= 9) return "2.3";
+        if (api >= 8) return "2.2";
+        if (api >= 7) return "2.1";
+        if (api >= 4) return "1.6";
+        if (api >= 3) return "1.5";
+        if (api >= 1) return "1.0";
         return String.valueOf(api);
     }
 

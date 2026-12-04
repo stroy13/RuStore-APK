@@ -103,6 +103,7 @@ public class MainActivity extends Activity {
     int appMinSdkVersion;
 
     private static int minAndroidMajorToApi(int major) {
+        if (major >= 19) return major;
         switch (major) {
             case 16: return 36;
             case 15: return 35;
@@ -116,6 +117,7 @@ public class MainActivity extends Activity {
             case 7: return 24;
             case 6: return 23;
             case 5: return 21;
+            case 4: return 19;
             default: return 0;
         }
     }
@@ -1066,10 +1068,10 @@ public class MainActivity extends Activity {
             nameTv.setText(appName);
             devTv.setText(dev);
             String meta = "Версия: " + version + "   •   " + human(size);
-            if (minAndroid > 0)
-                meta += "   •   Android: " + minAndroid + "+";
-            else if (minSdk > 0)
-                meta += "   •   Android: " + UpdatesActivity.minSdkVersionName(minSdk) + "+";
+            int effectiveApi = appMinSdkVersion > 0 ? appMinSdkVersion
+                    : (minSdk > 0 ? minSdk : minAndroidMajorToApi(minAndroid));
+            if (effectiveApi > 0)
+                meta += "   •   Android: " + UpdatesActivity.minSdkVersionName(effectiveApi) + "+";
             if (rating > 0) meta += "   •   ★ " + rating;
             metaTv.setText(meta);
             setupWhatsNew(whatsNew, version);
