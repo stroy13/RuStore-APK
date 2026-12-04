@@ -23,3 +23,4 @@ local.properties
 *.log
 *.zip
 .DS_Store
+update.json
